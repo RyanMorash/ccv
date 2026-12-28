@@ -335,6 +335,17 @@ uint32_t ccv_nnc_cmd_find_backend(const ccv_nnc_cmd_t cmd, const int tensor_memo
 	assert(cmd_idx >= 0 && cmd_idx < sizeof(init_map) / sizeof(init_map[0]));
 	assert(tensor_memory != 0 && tensor_formats != 0 && tensor_datatypes != 0);
 	int i;
+	// The order of the backends comes from a hash and changes when a backend is added. Hence, prefer one that is made for exactly
+	// this memory: a GPU backend that moves data also takes CPU to CPU, but CPU_REF has to do that when both are there.
+	for (i = 0; i < CCV_NNC_BACKEND_COUNT; i++)
+	{
+		const ccv_nnc_cmd_backend_registry_t api_registry = init_map[cmd_idx].backends[i];
+		if (api_registry.exec &&
+			api_registry.tensor_memory == tensor_memory &&
+			(api_registry.tensor_formats & tensor_formats) == tensor_formats &&
+			(api_registry.tensor_datatypes & tensor_datatypes) == tensor_datatypes)
+			return backend_init_map[i].backend;
+	}
 	for (i = 0; i < CCV_NNC_BACKEND_COUNT; i++)
 	{
 		const ccv_nnc_cmd_backend_registry_t api_registry = init_map[cmd_idx].backends[i];
