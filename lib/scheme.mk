@@ -6,11 +6,13 @@ DEBUG ?= 0
 ifeq ($(DEBUG), 1)
 	CFLAGS += -g -fno-omit-frame-pointer -O0
 	NVFLAGS += -g -O0
+	SYCLFLAGS += -g -O0
 	LDFLAGS += -g -fno-omit-frame-pointer -O0
 endif
 
 debug: CFLAGS += -g -fno-omit-frame-pointer -O0
 debug: NVFLAGS += -g -O0
+debug: SYCLFLAGS += -g -O0
 debug: LDFLAGS += -g -fno-omit-frame-pointer -O0
 debug: export DEBUG = 1
 debug: all
@@ -21,11 +23,13 @@ ASAN ?= 0
 ifeq ($(ASAN), 1)
 	CFLAGS += -g -fno-omit-frame-pointer -fsanitize=address
 	NVFLAGS += -g
+	SYCLFLAGS += -g
 	LDFLAGS += -g -fno-omit-frame-pointer -fsanitize=address
 endif
 
 asan: CFLAGS += -g -fno-omit-frame-pointer -fsanitize=address
 asan: NVFLAGS += -g
+asan: SYCLFLAGS += -g
 asan: LDFLAGS += -g -fno-omit-frame-pointer -fsanitize=address
 asan: export ASAN = 1
 asan: all
@@ -36,11 +40,13 @@ UBSAN ?= 0
 ifeq ($(UBSAN), 1)
 	CFLAGS += -g -fno-omit-frame-pointer -O0 -fsanitize=address -fsanitize=undefined
 	NVFLAGS += -g -O0
+	SYCLFLAGS += -g -O0
 	LDFLAGS += -g -fno-omit-frame-pointer -O0 -fsanitize=address -fsanitize=undefined
 endif
 
 ubsan: CFLAGS += -g -fno-omit-frame-pointer -O0 -fsanitize=address -fsanitize=undefined
 ubsan: NVFLAGS += -g -O0
+ubsan: SYCLFLAGS += -g -O0
 ubsan: LDFLAGS += -g -fno-omit-frame-pointer -O0 -fsanitize=address -fsanitize=undefined
 ubsan: export UBSAN = 1
 ubsan: all

@@ -13,6 +13,13 @@ config_setting(
 )
 
 config_setting(
+	name = "have_sycl",
+	values = {
+		"define": "using_sycl=true"
+	}
+)
+
+config_setting(
 	name = "have_mps",
 	values = {
 		"define": "enable_mps=true"

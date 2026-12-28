@@ -38,6 +38,9 @@ typedef struct {
 	int mp_hdr; // Memory pressure handler.
 	khash_t(dy_str)* freed; // The freed memory allocations.
 	khash_t(dy_alloc)* allocd; // The allocated memory.
+#ifdef HAVE_SYCL
+	pthread_mutex_t mutex; // For freed, the memory pressure handler can run on any thread.
+#endif
 } ccv_nnc_xpu_alloc_t;
 
 void* ccv_nnc_xpu_alloc(ccv_nnc_xpu_alloc_t* const xpu_alloc, const int device, ccv_nnc_stream_context_t* const stream, const size_t size);

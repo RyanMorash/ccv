@@ -146,7 +146,13 @@ static void* _co_main(void* userdata)
 		if (scheduler->head == 0)
 		{
 			pthread_cond_wait(&scheduler->wait, &scheduler->mutex);
+#ifdef HAVE_SYCL
+			// Check again with the mutex held. Streams resume tasks from several threads at once, without the mutex this can take a
+			// task out of the list while another one is added.
+			continue;
+#else
 			pthread_mutex_unlock(&scheduler->mutex);
+#endif
 		}
 		co_routine_t* task = scheduler->head;
 		_co_delete_task(scheduler, task);

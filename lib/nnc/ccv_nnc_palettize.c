@@ -1,7 +1,7 @@
 #include "ccv_nnc.h"
 #include "ccv_nnc_internal.h"
 #include <float.h>
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
@@ -986,7 +986,7 @@ void ccv_nnc_depalettize(const void* input, const int datatype, const int memory
 	if (memory_type == CCV_TENSOR_CPU_MEMORY)
 		_ccv_nnc_depalettize(input, datatype, input_length, qbits, number_in_blocks, output, output_length);
 	else {
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 		ccv_nnc_compat_depalettize(input, datatype, input_length, qbits, number_in_blocks, output, output_length, 0);
 #elif defined(HAVE_MPS)
 		ccv_nnc_mps_depalettize(input, datatype, input_length, qbits, number_in_blocks, output, output_length, 0);

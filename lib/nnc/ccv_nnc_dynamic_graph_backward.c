@@ -3,7 +3,7 @@
 #include "ccv_nnc_internal.h"
 #include "ccv_nnc_easy.h"
 #include "ccv_internal.h"
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #endif
 #include "_ccv_nnc_dynamic_graph.h"

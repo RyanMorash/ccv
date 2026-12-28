@@ -2,13 +2,16 @@
 #include "ccv_nnc_internal.h"
 #include "3rdparty/khash/khash.h"
 #include "ccv_nnc_easy.h"
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
 #endif
 #include <time.h>
 #include <sys/time.h>
+#ifdef HAVE_SYCL
+#include <pthread.h>
+#endif
 
 typedef struct {
 	const uint32_t cmd;
@@ -363,7 +366,7 @@ uint32_t ccv_nnc_cmd_find_backend(const ccv_nnc_cmd_t cmd, const int tensor_memo
 
 static void _ccv_nnc_cmd_set_device_id(ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	if (!stream_context)
 	{
 		int device_id;
@@ -624,7 +627,14 @@ ccv_nnc_cmd_t ccv_nnc_cmd_autotune(const ccv_nnc_cmd_t cmd, const size_t max_wor
 		}
 	}
 	if (flag == 0)
+	{
+#ifdef HAVE_SYCL
+		// There is no value for this key, don't let the next command with the same key find it.
+		ccv_nnc_cmd_autotune_key_free(key);
+		kh_del(autotune_executable_cache, g_autotune_executable_cache, kiter);
+#endif
 		return cmd;
+	}
 	_ccv_nnc_cmd_set_device_id(inputs, input_size, outputs, output_size, stream_context);
 	// Allocate inputs / outputs and fill them in.
 	ccv_nnc_tensor_t** copy_inputs;
@@ -900,6 +910,112 @@ void* ccv_nnc_cmd_aux(const ccv_nnc_cmd_t cmd)
 	return api_registry.aux;
 }
 
+#ifdef HAVE_SYCL
+KHASH_SET_INIT_INT64(cmd_failure)
+
+static void _ccv_nnc_cmd_print_tensors(char* const line, const int size, const char* const name, ccv_nnc_tensor_t* const* const tensors, const int tensor_size)
+{
+	int i, j;
+	int len = strlen(line);
+#define APPEND(...) do { if (len < size) len += snprintf(line + len, size - len, __VA_ARGS__); } while (0)
+	APPEND(", %s:", name);
+	for (i = 0; i < tensor_size; i++)
+	{
+		if (!tensors[i])
+		{
+			APPEND(" -");
+			continue;
+		}
+		const ccv_nnc_tensor_param_t info = tensors[i]->info;
+		const char* datatype = "?";
+		switch (CCV_GET_DATA_TYPE(info.datatype) == CCV_QX ? (info.datatype & 0xff) << 12 : CCV_GET_DATA_TYPE(info.datatype))
+		{
+			case CCV_8U: datatype = "8U"; break;
+			case CCV_32S: datatype = "32S"; break;
+			case CCV_32F: datatype = "32F"; break;
+			case CCV_64S: datatype = "64S"; break;
+			case CCV_64F: datatype = "64F"; break;
+			case CCV_16F: datatype = "16F"; break;
+			case CCV_16BF: datatype = "16BF"; break;
+		}
+		APPEND(" %s", datatype);
+		if (CCV_GET_DATA_TYPE(info.datatype) == CCV_QX)
+			APPEND("/QX%d(%d)", (info.datatype & 0xf00) >> 8, info.reserved);
+		APPEND(" %s %s%s[", info.format == CCV_TENSOR_FORMAT_NCHW ? "NCHW" : (info.format == CCV_TENSOR_FORMAT_NHWC ? "NHWC" : "CHWN"), CCV_TENSOR_GET_MEMORY(info.type) == CCV_TENSOR_GPU_MEMORY ? "GPU" : "CPU", CCV_IS_TENSOR_VIEW(tensors[i]) ? " view" : "");
+		for (j = 0; j < CCV_NNC_MAX_DIM_ALLOC && info.dim[j]; j++)
+			APPEND(j ? ", %d" : "%d", info.dim[j]);
+		APPEND("]");
+	}
+#undef APPEND
+}
+
+// Whether the memory of one of these couldn't be allocated.
+static int _ccv_nnc_cmd_has_no_memory(ccv_nnc_tensor_t* const* const inputs, const int input_size)
+{
+	int i;
+	for (i = 0; i < input_size; i++)
+		if (inputs[i] && CCV_TENSOR_GET_MEMORY(inputs[i]->info.type) == CCV_TENSOR_GPU_MEMORY && ccv_nnc_tensor_count(inputs[i]->info) > 0 && !cuhasmemory(inputs[i]->data.u8))
+			return 1;
+	return 0;
+}
+
+// Most callers don't look at the status of a command, and then the result is an image of noise. Report each kind of failure, but
+// only once, because the same command can run thousands of times. With CCV_SYCL_ABORT_ON_FAILURE=1, stop at the first one instead,
+// also when it is inside of a graph, whose status doesn't tell.
+// A command that is refused doesn't change its outputs (graphs do that, see ccv_nnc_tensors_set_nan). But the values of a tensor
+// without memory count as NaN, hence what is made from them is NaN too, also for somebody who only copies it to the CPU.
+static void _ccv_nnc_cmd_report_failure(const ccv_nnc_cmd_t cmd, const uint32_t backend, const int status, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
+{
+	if (_ccv_nnc_cmd_has_no_memory(inputs, input_size))
+		ccv_nnc_tensors_set_nan(outputs, output_size, stream_context);
+	static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+	static khash_t(cmd_failure)* reported = 0;
+	int i, ret;
+	uint64_t hash = 0xcbf29ce484222325;
+#define HASH(x) (hash = (hash ^ (uint64_t)(uint32_t)(x)) * 0x100000001b3)
+	HASH(cmd.cmd);
+	HASH(backend);
+	HASH(status);
+	for (i = 0; i < input_size + output_size; i++)
+	{
+		const ccv_nnc_tensor_t* const tensor = i < input_size ? inputs[i] : outputs[i - input_size];
+		HASH(tensor ? tensor->info.datatype : 0);
+		HASH(tensor ? tensor->info.format : 0);
+	}
+#undef HASH
+	pthread_mutex_lock(&mutex);
+	if (!reported)
+		reported = kh_init(cmd_failure);
+	(void)kh_put(cmd_failure, reported, (khint64_t)hash, &ret);
+	pthread_mutex_unlock(&mutex);
+	if (ret == 0)
+		return;
+	char line[2048];
+	if (backend == CCV_NNC_NO_BACKEND)
+		snprintf(line, sizeof(line), "[ccv_nnc] %s has no backend for this", ccv_nnc_cmd_name(cmd.cmd));
+	else
+		snprintf(line, sizeof(line), "[ccv_nnc] %s on %s returned %d", ccv_nnc_cmd_name(cmd.cmd), ccv_nnc_cmd_backend_name(backend), status);
+	_ccv_nnc_cmd_print_tensors(line, sizeof(line), "inputs", inputs, input_size);
+	_ccv_nnc_cmd_print_tensors(line, sizeof(line), "outputs", outputs, output_size);
+	fprintf(stderr, "%s\n", line);
+	const char* const abort_on_failure = getenv("CCV_SYCL_ABORT_ON_FAILURE");
+	if (abort_on_failure && atoi(abort_on_failure))
+		abort();
+}
+
+static int _ccv_nnc_cmd_use_gpu(ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size)
+{
+	int i;
+	for (i = 0; i < input_size; i++)
+		if (inputs[i] && CCV_TENSOR_GET_MEMORY(inputs[i]->info.type) == CCV_TENSOR_GPU_MEMORY)
+			return 1;
+	for (i = 0; i < output_size; i++)
+		if (outputs[i] && CCV_TENSOR_GET_MEMORY(outputs[i]->info.type) == CCV_TENSOR_GPU_MEMORY)
+			return 1;
+	return 0;
+}
+#endif
+
 int ccv_nnc_cmd_exec(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
 	// If it is no-op, return as if succeed already.
@@ -931,14 +1047,31 @@ int ccv_nnc_cmd_exec(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const i
 				tensor_memory |= CCV_TENSOR_GET_MEMORY(outputs[i]->info.type), tensor_formats |= outputs[i]->info.format, tensor_datatypes |= CCV_GET_DATA_TYPE(outputs[i]->info.datatype);
 		backend = ccv_nnc_cmd_find_backend(cmd, tensor_memory, tensor_formats, tensor_datatypes);
 	}
+#ifdef HAVE_SYCL
+	if (backend == CCV_NNC_NO_BACKEND && _ccv_nnc_cmd_use_gpu(inputs, input_size, outputs, output_size))
+	{
+		_ccv_nnc_cmd_report_failure(cmd, backend, CCV_NNC_EXEC_NO_KERNEL, inputs, input_size, outputs, output_size, stream_context);
+		return CCV_NNC_EXEC_NO_KERNEL;
+	}
+#endif
 	assert(backend != CCV_NNC_NO_BACKEND);
 	const int backend_idx = _ccv_nnc_cmd_backend_ph(backend);
 	assert(backend_idx >= 0 && backend_idx < CCV_NNC_BACKEND_COUNT);
 	const ccv_nnc_cmd_backend_registry_t api_registry = init_map[cmd_idx].backends[backend_idx];
 	if (!api_registry.exec)
+	{
+#ifdef HAVE_SYCL
+		if (_ccv_nnc_cmd_use_gpu(inputs, input_size, outputs, output_size))
+			_ccv_nnc_cmd_report_failure(cmd, backend, CCV_NNC_EXEC_NO_KERNEL, inputs, input_size, outputs, output_size, stream_context);
+#endif
 		return CCV_NNC_EXEC_NO_KERNEL;
+	}
 	// Everything is out, call the underlying implementation.
 	int ret = api_registry.exec(cmd, hint, flags, inputs, input_size, outputs, output_size, stream_context);
+#ifdef HAVE_SYCL
+	if (ret != CCV_NNC_EXEC_SUCCESS && backend == CCV_NNC_BACKEND_GPU_SYCL)
+		_ccv_nnc_cmd_report_failure(cmd, backend, ret, inputs, input_size, outputs, output_size, stream_context);
+#endif
 	if (!stream_context)
 		ccv_nnc_stream_context_drain(stream_context);
 	return ret;
@@ -961,7 +1094,7 @@ int ccv_nnc_cmd_attr(const ccv_nnc_cmd_t cmd, const int flags)
 
 void ccv_nnc_set_profiler(int state)
 {
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	cusetprofiler(state);
 #endif
 }
@@ -1010,7 +1143,7 @@ void ccv_nnc_set_device_permutation(const int type, const int* const device_map,
 {
 	if (type != CCV_STREAM_CONTEXT_GPU)
 		return;
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	cusetdevicemap(device_map, size);
 #endif
 }

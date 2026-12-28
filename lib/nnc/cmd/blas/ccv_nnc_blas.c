@@ -88,14 +88,14 @@ static void _ccv_nnc_gemm_tensor_auto_forw(const ccv_nnc_cmd_param_t cmd, const 
 }
 
 REGISTER_COMMAND(CCV_NNC_GEMM_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_gemm_cpu_ref.c, ccv_nnc_gemm_cpu_opt.c, gpu/ccv_nnc_gemm_gpu_cublas.cu, mps/ccv_nnc_gemm_mps.m)
+	FIND_BACKEND(ccv_nnc_gemm_cpu_ref.c, ccv_nnc_gemm_cpu_opt.c, gpu/ccv_nnc_gemm_gpu_cublas.cu, mps/ccv_nnc_gemm_mps.m, sycl/ccv_nnc_gemm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_gemm_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_gemm_tensor_auto_forw;
 }
 
 REGISTER_COMMAND(CCV_NNC_GEMM_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_gemm_cpu_ref.c, ccv_nnc_gemm_cpu_opt.c, gpu/ccv_nnc_gemm_gpu_cublas.cu, mps/ccv_nnc_gemm_mps.m)
+	FIND_BACKEND(ccv_nnc_gemm_cpu_ref.c, ccv_nnc_gemm_cpu_opt.c, gpu/ccv_nnc_gemm_gpu_cublas.cu, mps/ccv_nnc_gemm_mps.m, sycl/ccv_nnc_gemm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_gemm_back_bitmask;
 	registry->tensor_auto = ccv_nnc_hint_tensor_auto_backward_from_inputs;
@@ -149,7 +149,7 @@ static void _ccv_nnc_broadcast_tensor_auto_forw(const ccv_nnc_cmd_param_t cmd, c
 }
 
 REGISTER_COMMAND(CCV_NNC_ADD_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_add_cpu_ref.c, gpu/ccv_nnc_add_gpu_cudnn.cu, mps/ccv_nnc_add_mps.m)
+	FIND_BACKEND(ccv_nnc_add_cpu_ref.c, gpu/ccv_nnc_add_gpu_cudnn.cu, mps/ccv_nnc_add_mps.m, sycl/ccv_nnc_add_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_add_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_broadcast_tensor_auto_forw;
@@ -157,7 +157,7 @@ REGISTER_COMMAND(CCV_NNC_ADD_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
 }
 
 REGISTER_COMMAND(CCV_NNC_ADD_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_add_cpu_ref.c, gpu/ccv_nnc_add_gpu_cudnn.cu, mps/ccv_nnc_add_mps.m)
+	FIND_BACKEND(ccv_nnc_add_cpu_ref.c, gpu/ccv_nnc_add_gpu_cudnn.cu, mps/ccv_nnc_add_mps.m, sycl/ccv_nnc_add_sycl.cpp)
 {
 	registry->flags = CCV_NNC_CMD_ATTR_NULL_IS_ONES;
 	registry->bitmask = _ccv_nnc_add_back_bitmask;
@@ -191,7 +191,7 @@ static int _ccv_nnc_mul_back_bitmask(const ccv_nnc_cmd_param_t cmd, const int in
 }
 
 REGISTER_COMMAND(CCV_NNC_MUL_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_mul_cpu_ref.c, gpu/ccv_nnc_mul_gpu_cudnn.cu, mps/ccv_nnc_mul_mps.m)
+	FIND_BACKEND(ccv_nnc_mul_cpu_ref.c, gpu/ccv_nnc_mul_gpu_cudnn.cu, mps/ccv_nnc_mul_mps.m, sycl/ccv_nnc_mul_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_mul_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_broadcast_tensor_auto_forw;
@@ -199,7 +199,7 @@ REGISTER_COMMAND(CCV_NNC_MUL_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
 }
 
 REGISTER_COMMAND(CCV_NNC_MUL_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_mul_cpu_ref.c, gpu/ccv_nnc_mul_gpu_cudnn.cu, mps/ccv_nnc_mul_mps.m)
+	FIND_BACKEND(ccv_nnc_mul_cpu_ref.c, gpu/ccv_nnc_mul_gpu_cudnn.cu, mps/ccv_nnc_mul_mps.m, sycl/ccv_nnc_mul_sycl.cpp)
 {
 	registry->flags = CCV_NNC_CMD_ATTR_NULL_IS_ONES;
 	registry->bitmask = _ccv_nnc_mul_back_bitmask;
@@ -227,7 +227,7 @@ static int _ccv_nnc_scalar_mul_back_bitmask(const ccv_nnc_cmd_param_t cmd, const
 }
 
 REGISTER_COMMAND(CCV_NNC_SCALAR_MUL_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_mul_cpu_ref.c, gpu/ccv_nnc_mul_gpu_cudnn.cu, mps/ccv_nnc_mul_mps.m)
+	FIND_BACKEND(ccv_nnc_mul_cpu_ref.c, gpu/ccv_nnc_mul_gpu_cudnn.cu, mps/ccv_nnc_mul_mps.m, sycl/ccv_nnc_mul_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_scalar_mul_forw_bitmask;
 	registry->tensor_auto = ccv_nnc_hint_tensor_auto_forward_from_inputs;
@@ -235,7 +235,7 @@ REGISTER_COMMAND(CCV_NNC_SCALAR_MUL_FORWARD)(ccv_nnc_cmd_registry_t* const regis
 }
 
 REGISTER_COMMAND(CCV_NNC_SCALAR_MUL_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_mul_cpu_ref.c, gpu/ccv_nnc_mul_gpu_cudnn.cu, mps/ccv_nnc_mul_mps.m)
+	FIND_BACKEND(ccv_nnc_mul_cpu_ref.c, gpu/ccv_nnc_mul_gpu_cudnn.cu, mps/ccv_nnc_mul_mps.m, sycl/ccv_nnc_mul_sycl.cpp)
 {
 	registry->flags = CCV_NNC_CMD_ATTR_NULL_IS_ONES;
 	registry->bitmask = _ccv_nnc_scalar_mul_back_bitmask;
@@ -269,7 +269,7 @@ static int _ccv_nnc_cmul_back_bitmask(const ccv_nnc_cmd_param_t cmd, const int i
 }
 
 REGISTER_COMMAND(CCV_NNC_CMUL_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_cmul_cpu_ref.c, gpu/ccv_nnc_cmul_gpu_ref.cu, mps/ccv_nnc_cmul_mps.m)
+	FIND_BACKEND(ccv_nnc_cmul_cpu_ref.c, gpu/ccv_nnc_cmul_gpu_ref.cu, mps/ccv_nnc_cmul_mps.m, sycl/ccv_nnc_cmul_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_cmul_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_broadcast_tensor_auto_forw;
@@ -277,7 +277,7 @@ REGISTER_COMMAND(CCV_NNC_CMUL_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
 }
 
 REGISTER_COMMAND(CCV_NNC_CMUL_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_cmul_cpu_ref.c, gpu/ccv_nnc_cmul_gpu_ref.cu, mps/ccv_nnc_cmul_mps.m)
+	FIND_BACKEND(ccv_nnc_cmul_cpu_ref.c, gpu/ccv_nnc_cmul_gpu_ref.cu, mps/ccv_nnc_cmul_mps.m, sycl/ccv_nnc_cmul_sycl.cpp)
 {
 	registry->flags = CCV_NNC_CMD_ATTR_NULL_IS_ONES;
 	registry->bitmask = _ccv_nnc_cmul_back_bitmask;
@@ -377,14 +377,14 @@ static void _ccv_nnc_segmented_gemm_tensor_auto_forw(const ccv_nnc_cmd_param_t c
 }
 
 REGISTER_COMMAND(CCV_NNC_SEGMENTED_GEMM_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_segmented_gemm_cpu_ref.c, gpu/ccv_nnc_segmented_gemm_gpu_cublas.cu, mps/ccv_nnc_segmented_gemm_mps.m)
+	FIND_BACKEND(ccv_nnc_segmented_gemm_cpu_ref.c, gpu/ccv_nnc_segmented_gemm_gpu_cublas.cu, mps/ccv_nnc_segmented_gemm_mps.m, sycl/ccv_nnc_segmented_gemm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_segmented_gemm_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_segmented_gemm_tensor_auto_forw;
 }
 
 REGISTER_COMMAND(CCV_NNC_SEGMENTED_GEMM_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_segmented_gemm_cpu_ref.c, gpu/ccv_nnc_segmented_gemm_gpu_cublas.cu, mps/ccv_nnc_segmented_gemm_mps.m)
+	FIND_BACKEND(ccv_nnc_segmented_gemm_cpu_ref.c, gpu/ccv_nnc_segmented_gemm_gpu_cublas.cu, mps/ccv_nnc_segmented_gemm_mps.m, sycl/ccv_nnc_segmented_gemm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_segmented_gemm_back_bitmask;
 	registry->tensor_auto = ccv_nnc_hint_tensor_auto_backward_from_inputs;

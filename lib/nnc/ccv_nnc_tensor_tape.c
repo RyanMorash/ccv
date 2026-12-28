@@ -11,7 +11,7 @@
 #include "_ccv_nnc_graph.h"
 #include "ccv_nnc_internal.h"
 #include "ccv_nnc_easy.h"
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
@@ -199,7 +199,7 @@ static void _ccv_nnc_tensor_from_tape(ccv_array_t* const tensor_data, ccv_nnc_te
 		} else {
 			const size_t size = ccv_nnc_tensor_data_size(tensor->info);
 			data_array->data[idx].type = tensor->info.type;
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 			if (CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_GPU_MEMORY)
 				data_array->data[idx].data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(tensor->info.type), size);
 			else
@@ -435,7 +435,7 @@ void ccv_nnc_tensor_tape_free(ccv_nnc_tensor_tape_t* const tape)
 			for (j = 0; j < size; j++)
 				if (data_array->data[j].data.u8 && !CCV_NUMERIC_DATA_NO_ALLOC(data_array->data[j].data))
 				{
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 					if (CCV_TENSOR_GET_MEMORY(data_array->data[j].type) == CCV_TENSOR_GPU_MEMORY)
 						cufree(CCV_TENSOR_GET_DEVICE_ID(data_array->data[j].type), data_array->data[j].data.u8);
 					else

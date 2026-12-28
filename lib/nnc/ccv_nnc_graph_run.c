@@ -4,7 +4,7 @@
 #include "ccv_internal.h"
 #include "_ccv_nnc_graph.h"
 #include "_ccv_nnc_stream.h"
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
@@ -245,7 +245,7 @@ void ccv_nnc_print_tensor_info(const ccv_nnc_tensor_t* const tensor)
 	const int len = ccv_min(tensor->info.dim[nd - 1], 3);
 	if (CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_GPU_MEMORY)
 	{
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 		switch (tensor->info.datatype)
 		{
 			case CCV_16F: {
@@ -538,6 +538,10 @@ static co_routine_t* _ccv_nnc_graph_exec_run_task(ccv_nnc_graph_t* const graph, 
 		const int status = ccv_nnc_cmd_exec(node->cmd, node->hint, flags, inputs, node->input_size, outputs, node->output_size, node_stream);
 		if (status != 0)
 			PRINT(CCV_CLI_INFO, "Invalid Status: %d\n", status);
+#ifdef HAVE_SYCL
+		if (status != 0)
+			ccv_nnc_graph_exec_set_nan(node->cmd, inputs, node->input_size, outputs, node->output_size, node_stream);
+#endif
 		if (CCV_CLI_OUTPUT_LEVEL_IS(CCV_CLI_VERBOSE))
 		{
 			for (i = 0; i < node->output_size; i++)
@@ -928,7 +932,12 @@ static inline void _ccv_nnc_graph_exec_run(ccv_nnc_graph_t* const graph, ccv_nnc
 				ccv_nnc_print_tensor_info(inputs[i]);
 			PRINT(CCV_CLI_INFO, "\n");
 		}
+#ifdef HAVE_SYCL
+		if (ccv_nnc_cmd_exec(node->cmd, node->hint, flags, inputs, node->input_size, outputs, node->output_size, stream_context) != 0)
+			ccv_nnc_graph_exec_set_nan(node->cmd, inputs, node->input_size, outputs, node->output_size, stream_context);
+#else
 		ccv_nnc_cmd_exec(node->cmd, node->hint, flags, inputs, node->input_size, outputs, node->output_size, stream_context);
+#endif
 		for (i = 0; i < node->output_size; i++)
 		{
 			PRINT(CCV_CLI_INFO, "|<- %d. %p (%p:%d)", i + 1, outputs[i], (outputs[i] ? outputs[i]->data.u8 : 0), (outputs[i] ? CCV_TENSOR_GET_DEVICE_ID(outputs[i]->info.type) : -1));

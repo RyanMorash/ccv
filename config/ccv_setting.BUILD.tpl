@@ -27,6 +27,13 @@ config_setting(
 )
 
 config_setting(
+    name = "have_sycl",
+    values = {
+        "define": "using_sycl=true"
+    }
+)
+
+config_setting(
     name = "have_mps",
     values = {
         "define": "enable_mps=true"
@@ -57,6 +64,9 @@ cc_library(
         "//conditions:default": []
     }) + select({
         ":have_mps": ["HAVE_MPS"],
+        "//conditions:default": []
+    }) + select({
+        ":have_sycl": %{ccv_setting_sycl_defines},
         "//conditions:default": []
     }) + %{ccv_setting_defines},
     linkopts = ["-lm"] + %{ccv_setting_linkopts}

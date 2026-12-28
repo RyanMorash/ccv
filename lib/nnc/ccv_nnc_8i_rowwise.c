@@ -14,7 +14,7 @@
 #ifdef USE_DISPATCH
 #include <dispatch/dispatch.h>
 #endif
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
@@ -3062,7 +3062,7 @@ void ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, cons
 	assert(!(format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) || row_length % 256 == 0);
 	if (memory_type != CCV_TENSOR_CPU_MEMORY)
 	{
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 		ccv_nnc_compat_dequantize_8i_rowwise_x_fp(input, datatype, input_length, row_length, format, output, output_length, 0);
 #elif defined(HAVE_MPS)
 		assert(datatype != CCV_64F);
@@ -3487,7 +3487,7 @@ void ccv_nnc_dequantize_8i_rowwise(const void* input, const int datatype, const 
 	assert(output_length % row_length == 0);
 	if (memory_type != CCV_TENSOR_CPU_MEMORY)
 	{
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 		ccv_nnc_compat_dequantize_8i_rowwise(input, datatype, input_length, row_length, output, output_length, 0);
 #elif defined(HAVE_MPS)
 		assert(datatype != CCV_64F);

@@ -6,7 +6,7 @@
 #include "3rdparty/sqlite3/sqlite3.h"
 #include <limits.h>
 #include <stdint.h>
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif HAVE_MPS
 #include "mps/ccv_nnc_mps.h"
@@ -172,7 +172,7 @@ int ccv_nnc_tensor_write(const ccv_nnc_tensor_t* const tensor, void* const handl
 	const void* payload = tensor->data.u8;
 	size_t payload_size = data_size;
 	unsigned int identifier = 0;
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	if (CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_GPU_MEMORY)
 	{
 		if (!options || !options->encode)
@@ -373,6 +373,11 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 		sqlite3_finalize(tensor_select_stmt);
 		return CCV_IO_ERROR;
 	}
+#ifdef HAVE_SYCL
+	// Until this function returns, also for the tensors that decode creates.
+	__attribute__((cleanup(cuweightsend))) const int weights_depth = cuweightsbegin();
+	(void)weights_depth;
+#endif
 	ccv_nnc_tensor_t* tensor = *tensor_out;
 	ccv_nnc_tensor_param_t tensor_params;
 	int datatype = 0;
@@ -447,7 +452,7 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 		ccv_nnc_tensor_param_t params = tensor_params;
 		params.datatype = datatype;
 		const size_t source_data_size = ccv_nnc_tensor_data_size(params);
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 		if (CCV_TENSOR_GET_MEMORY(tensor_params.type) == CCV_TENSOR_GPU_MEMORY)
 		{
 			const size_t data_size = ccv_nnc_tensor_data_size(tensor_params);
@@ -707,7 +712,7 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 		if (datatype != tensor_params.datatype)
 			{ assert(options && options->decode); }
 		size_t data_size = ccv_nnc_tensor_data_size(tensor_params);
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 		if (!options || !options->decode)
 		{
 			if (CCV_TENSOR_GET_MEMORY(tensor_params.type) == CCV_TENSOR_GPU_MEMORY)

@@ -6,6 +6,8 @@
 #include "_ccv_nnc_dynamic_graph.h"
 #ifdef HAVE_MPS
 #include "mps/ccv_nnc_mps.h"
+#elif defined(HAVE_SYCL)
+#include "gpu/ccv_nnc_compat.h"
 #endif
 
 // MARK - Level-4 API
@@ -21,6 +23,9 @@ ccv_nnc_dynamic_graph_t* ccv_nnc_dynamic_graph_new(void)
 	graph->xpu_alloc.mp_hdr = -1;
 	graph->xpu_alloc.freed = kh_init(dy_str);
 	graph->xpu_alloc.allocd = kh_init(dy_alloc);
+#ifdef HAVE_SYCL
+	pthread_mutex_init(&graph->xpu_alloc.mutex, 0);
+#endif
 	// These may not be used as frequent, init as needed.
 	graph->stateful_execs = 0;
 	graph->reuse_stateful_exec = -1;
@@ -709,6 +714,10 @@ void ccv_nnc_dynamic_graph_exec_ret(ccv_nnc_dynamic_graph_t* const graph, const 
 				_ccv_nnc_dynamic_graph_clear_fast_fence_marks(marked_tensors, marked_size);
 			if (status != 0)
 				PRINT(CCV_CLI_INFO, "Invalid Status: %d\n", status);
+#ifdef HAVE_SYCL
+			if (status != 0)
+				ccv_nnc_graph_exec_set_nan(cmd, input_tensors + i * per_input_size, per_input_size, output_tensors, per_output_size, stream_0);
+#endif
 			if (CCV_CLI_OUTPUT_LEVEL_IS(CCV_CLI_VERBOSE))
 			{
 				for (k = 0; k < per_output_size; k++)
@@ -746,6 +755,10 @@ void ccv_nnc_dynamic_graph_exec_ret(ccv_nnc_dynamic_graph_t* const graph, const 
 		const int status = ccv_nnc_cmd_exec(cmd, hint, flags, input_tensors, per_input_size, output_tensors, per_output_size, stream_context);
 		if (status != 0)
 			_ccv_nnc_dynamic_graph_clear_fast_fence_marks(marked_tensors, marked_size);
+#ifdef HAVE_SYCL
+		if (status != 0)
+			ccv_nnc_graph_exec_set_nan(cmd, input_tensors, per_input_size, output_tensors, per_output_size, stream_context);
+#endif
 		for (i = 0; i < per_output_size; i++)
 		{
 			PRINT(CCV_CLI_INFO, "|<- %d. %p (%p:%d)", i + 1, output_tensors[i], (output_tensors[i] ? output_tensors[i]->data.u8 : 0), (output_tensors[i] ? CCV_TENSOR_GET_DEVICE_ID(output_tensors[i]->info.type) : -1));

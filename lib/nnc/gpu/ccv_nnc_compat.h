@@ -10,8 +10,11 @@
 #ifndef GUARD_ccv_nnc_compat_h
 #define GUARD_ccv_nnc_compat_h
 
-#ifndef HAVE_CUDA
-#error "This file requires to be compiled with CUDA support."
+#if !defined(HAVE_CUDA) && !defined(HAVE_SYCL)
+#error "This file requires to be compiled with CUDA or SYCL support."
+#endif
+#if defined(HAVE_CUDA) && defined(HAVE_SYCL)
+#error "CUDA and SYCL both implement these functions, only one of them can be there."
 #endif
 
 #ifdef __cplusplus
@@ -37,6 +40,29 @@ void cusetdevicemap(const int* const device_map, const int size);
 void cufileread(const int fd, const off_t file_offset, void* const buf, const size_t size);
 void* cumallocmanaged(int device, size_t size);
 void cumemadvisereadmostly(int device, void* ptr, size_t size);
+#ifdef HAVE_SYCL
+CCV_WARN_UNUSED(int) cufileopen(const char* const filename, const off_t file_offset, const size_t size); // -1 if these bytes are not there, that is reported.
+CCV_WARN_UNUSED(int) cuweightsfit(int device, size_t size); // Whether weights of this size leave enough memory for the activations.
+// Between these two, the tensors that this thread creates are weights. The ones that don't fit go to system memory (cumallocmanaged).
+CCV_WARN_UNUSED(int) cuweightsbegin(void);
+void cuweightsend(const int* const depth);
+CCV_WARN_UNUSED(int) cuweightsreading(void);
+// For callers that cannot go on without a pointer after cumalloc failed. This takes no memory, cufree frees it. Commands return an
+// error for tensors in there.
+void* cumallocfailed(int device, size_t size);
+CCV_WARN_UNUSED(int) cuisfailed(const void* const ptr);
+CCV_WARN_UNUSED(int) cuhasmemory(const void* const ptr); // 0 for a null pointer, an unknown one, or if the allocation failed.
+// What an error of the SYCL runtime is about. Its exceptions only have the name of a status of the driver in their text.
+enum {
+	CCV_NNC_SYCL_ERROR_OTHER,
+	CCV_NNC_SYCL_ERROR_DEVICE_LOST, // Ends the process, unless CCV_SYCL_EXIT_ON_DEVICE_LOST is 0.
+	CCV_NNC_SYCL_ERROR_OUT_OF_MEMORY, // Of the device or the host, oneDNN doesn't tell.
+	CCV_NNC_SYCL_ERROR_OUT_OF_DEVICE_MEMORY,
+	CCV_NNC_SYCL_ERROR_OUT_OF_HOST_MEMORY,
+	CCV_NNC_SYCL_ERROR_OUT_OF_RESOURCES
+};
+CCV_WARN_UNUSED(int) ccv_nnc_sycl_error_kind(const char* const what);
+#endif
 
 // Stream context
 CCV_WARN_UNUSED(ccv_nnc_stream_context_t*) ccv_nnc_init_stream_context(ccv_nnc_stream_context_t* const stream_context);
@@ -81,6 +107,11 @@ void ccv_nnc_compat_decode_qx(const void* input, const ccv_nnc_tensor_param_t pa
 CCV_WARN_UNUSED(int) ccv_nnc_compat_8i_rowwise_gemm_supported(const int datatype, const void* const a, const void* const w, const void* const bias, const void* const b, const int m, const int n, const int k, size_t* const workspace_size);
 CCV_WARN_UNUSED(int) ccv_nnc_compat_8i_rowwise_gemm(const int datatype, const void* const a, const void* const w, const void* const bias, void* const b, const int m, const int n, const int k, void* const workspace, ccv_nnc_stream_context_t* const stream_context);
 void ccv_nnc_tensor_prefetch_async(ccv_nnc_tensor_t* const tensor, const ccv_nnc_stream_context_t* const stream_context);
+#ifdef HAVE_SYCL
+// For the outputs of a command that failed on the GPU, when nobody gets its status. Integers stay as they are.
+void ccv_nnc_tensors_set_nan(ccv_nnc_tensor_t* const* const tensors, const int tensor_size, ccv_nnc_stream_context_t* const stream_context);
+void ccv_nnc_graph_exec_set_nan(const ccv_nnc_cmd_t cmd, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context); // Only if this command uses the GPU.
+#endif
 #ifdef __cplusplus
 }
 #endif

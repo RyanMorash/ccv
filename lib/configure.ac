@@ -11,6 +11,10 @@ AC_SUBST(MFA_COMPAT_LIB, ["mfa/libnnc-compat-mfa.o"])
 AC_SUBST(MPS_COMPAT_LIB, ["mps/libnnc-compat-mps.o"])
 AC_SUBST(MPS_CMD_LIB, ["libnnc-cmd-mps.o"])
 AC_SUBST(NV_SM_FLAGS, ["-arch=sm_70 -std=c++14"])
+AC_SUBST(SYCLCC, [""])
+AC_SUBST(SYCL_TARGET_FLAGS, [""])
+AC_SUBST(SYCL_COMPAT_LIB, ["sycl/libnnc-compat-sycl.o"])
+AC_SUBST(SYCL_CMD_LIB, ["libnnc-cmd-sycl.o"])
 
 # check if clang exists
 AC_CHECK_PROG(CC, clang, clang)
@@ -204,7 +208,7 @@ AC_ARG_ENABLE(mps, [AS_HELP_STRING([--enable-mps], [Enable Metal support])], [mp
 if test "$mps_support" = yes; then
 	AC_MSG_RESULT(yes)
 	AC_SUBST(DEFINE_MACROS, ["$DEFINE_MACROS-D HAVE_MPS "])
-	AC_SUBST(MKLDFLAGS, ["$MKLDFLAGS-framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -framework CoreVideo -framework CoreML -framework IOSurface -framework Metal -lc++ "])
+	AC_SUBST(MKLDFLAGS, ["$MKLDFLAGS-framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -framework Foundation -framework CoreVideo -framework CoreML -framework IOSurface -framework Metal -lc++ "])
 	# IOKit core-count discovery supports macOS and Mac Catalyst.
 	AC_PREPROC_IFELSE([AC_LANG_SOURCE([[
 #include <TargetConditionals.h>
@@ -220,6 +224,53 @@ else
 	AC_SUBST(MFA_COMPAT_LIB, [""])
 	AC_SUBST(MPS_COMPAT_LIB, [""])
 	AC_SUBST(MPS_CMD_LIB, [""])
+fi
+
+# check for SYCL support
+AC_MSG_CHECKING([sycl])
+AC_ARG_WITH(sycl, [AS_HELP_STRING([--with-sycl], [Enable SYCL support with the oneAPI DPC++ compiler at [ARG=/opt/intel/oneapi/compiler/latest]])], [sycl_prefix=$withval], [sycl_prefix="no"])
+AC_ARG_WITH(sycl-targets, [AS_HELP_STRING([--with-sycl-targets], [-fsycl-targets for ahead-of-time compilation [ARG=spir64], for example, intel_gpu_bmg_g21,spir64])], [sycl_targets=$withval], [sycl_targets="spir64"])
+AC_ARG_WITH(onednn, [AS_HELP_STRING([--with-onednn], [oneDNN installation built with the SYCL GPU runtime [ARG=/usr/local]])], [onednn_prefix=$withval], [onednn_prefix="/usr/local"])
+if test "$sycl_prefix" = yes; then
+	sycl_prefix="/opt/intel/oneapi/compiler/latest"
+fi
+if test "$onednn_prefix" = yes; then
+	onednn_prefix="/usr/local"
+fi
+if test "$sycl_prefix" != no; then
+	if test ! -x "$sycl_prefix/bin/icpx"; then
+		AC_MSG_ERROR([there is no icpx in $sycl_prefix/bin])
+	fi
+	if test -n "$CUDA_CMD_LIB" || test -n "$MPS_CMD_LIB"; then
+		AC_MSG_ERROR([--with-sycl cannot be combined with CUDA or MPS])
+	fi
+	AC_MSG_RESULT([yes, $sycl_prefix])
+	AC_MSG_CHECKING([sycl targets])
+	if test "$sycl_targets" = spir64; then
+		AC_MSG_RESULT([spir64 alone, kernels are compiled at their first use (--with-sycl-targets=intel_gpu_bmg_g21,spir64 compiles them now for Arc B-series)])
+	else
+		AC_MSG_RESULT([$sycl_targets])
+	fi
+	AC_SUBST(SYCLCC, ["$sycl_prefix/bin/icpx"])
+	AC_SUBST(SYCL_TARGET_FLAGS, ["-fsycl-targets=$sycl_targets"])
+	AC_SUBST(DEFINE_MACROS, ["$DEFINE_MACROS-D HAVE_SYCL "])
+	# --disable-new-dtags emits DT_RPATH, which also applies to the dependencies of libdnnl.so (it has no runpath of its own).
+	AC_SUBST(MKLDFLAGS, ["$MKLDFLAGS-L$sycl_prefix/lib -Wl,--disable-new-dtags,-rpath,$sycl_prefix/lib -lsycl -lstdc++ "])
+	AC_MSG_CHECKING([oneDNN])
+	if test "$onednn_prefix" != no && test -f "$onednn_prefix/include/oneapi/dnnl/dnnl_sycl.hpp"; then
+		AC_MSG_RESULT([yes, $onednn_prefix])
+		AC_SUBST(DEFINE_MACROS, ["$DEFINE_MACROS-D HAVE_ONEDNN "])
+		AC_SUBST(CPPFLAGS, ["$CPPFLAGS -I$onednn_prefix/include "])
+		AC_SUBST(MKLDFLAGS, ["$MKLDFLAGS-L$onednn_prefix/lib -Wl,-rpath,$onednn_prefix/lib -ldnnl "])
+	elif test -n "$with_onednn" && test "$onednn_prefix" != no; then
+		AC_MSG_ERROR([there is no include/oneapi/dnnl/dnnl_sycl.hpp in $onednn_prefix])
+	else
+		AC_MSG_RESULT([no])
+	fi
+else
+	AC_MSG_RESULT(no)
+	AC_SUBST(SYCL_COMPAT_LIB, [""])
+	AC_SUBST(SYCL_CMD_LIB, [""])
 fi
 
 # for display only, concatenate CFLAGS and DEFINE_MACROS

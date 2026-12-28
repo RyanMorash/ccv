@@ -5,7 +5,7 @@
 #include "_ccv_cnnp_model.h"
 #include "_ccv_nnc_graph.h"
 #include "_ccv_nnc_symbolic_graph.h"
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
@@ -191,6 +191,9 @@ static void _ccv_cnnp_compiled_data_init(ccv_cnnp_compiled_data_t* const compile
 	compiled_data->xpu_alloc.mp_hdr = -1;
 	compiled_data->xpu_alloc.freed = kh_init(dy_str);
 	compiled_data->xpu_alloc.allocd = kh_init(dy_alloc);
+#ifdef HAVE_SYCL
+	pthread_mutex_init(&compiled_data->xpu_alloc.mutex, 0);
+#endif
 	compiled_data->gradient_checkpoints = gradient_checkpoints;
 }
 
@@ -3204,8 +3207,8 @@ void ccv_cnnp_model_parameter_gradients_map(ccv_cnnp_model_t* const model, const
 
 void ccv_cnnp_model_parameters_to_unified_memory(ccv_cnnp_model_t* const model, const ccv_cnnp_model_io_t parameters, ccv_nnc_stream_context_t* const stream_context)
 {
-	// Only CUDA backend has this feature.
-#ifdef HAVE_CUDA
+	// Only the CUDA and SYCL backends have this feature.
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	int to_param_ref;
 	ccv_array_t* const to_parameter_indices = _ccv_cnnp_model_parameter_indices(model, parameters, &to_param_ref);
 	// To models.

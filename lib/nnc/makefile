@@ -7,7 +7,7 @@ SRCS := ccv_nnc_cmd.c ccv_nnc_tensor.c ccv_nnc_tensor_io.c ccv_nnc_stream.c ccv_
 
 SRC_OBJS := $(patsubst %.c,%.o,$(SRCS))
 
-.PHONY: release all lib clean cmd libnnc.o cmd/libnnc-cmd.o gpu/libnnc-compat-cuda.o mfa/libnnc-compat-mfa.o mps/libnnc-compat-mps.o
+.PHONY: release all lib clean cmd libnnc.o cmd/libnnc-cmd.o gpu/libnnc-compat-cuda.o mfa/libnnc-compat-mfa.o mps/libnnc-compat-mps.o sycl/libnnc-compat-sycl.o
 
 release: all
 
@@ -18,9 +18,9 @@ all: lib
 lib: libnnc.o
 
 clean:
-	${MAKE} -C ./cmd clean ; ${MAKE} -C ./gpu clean ; ${MAKE} -C ./mfa clean ; ${MAKE} -C ./mps clean ; rm -f *.o gpu/*.o
+	${MAKE} -C ./cmd clean ; ${MAKE} -C ./gpu clean ; ${MAKE} -C ./mfa clean ; ${MAKE} -C ./mps clean ; ${MAKE} -C ./sycl clean ; rm -f *.o gpu/*.o
 
-libnnc.o: $(SRC_OBJS) cmd/libnnc-cmd.o $(CUDA_COMPAT_LIB) $(MFA_COMPAT_LIB) $(MPS_COMPAT_LIB)
+libnnc.o: $(SRC_OBJS) cmd/libnnc-cmd.o $(CUDA_COMPAT_LIB) $(MFA_COMPAT_LIB) $(MPS_COMPAT_LIB) $(SYCL_COMPAT_LIB)
 	ld -r $^ -o $@
 
 %.o: %.c
@@ -43,6 +43,9 @@ mfa/libnnc-compat-mfa.o:
 
 mps/libnnc-compat-mps.o:
 	${MAKE} -C ./mps
+
+sycl/libnnc-compat-sycl.o:
+	${MAKE} -C ./sycl
 
 dep: .dep.mk
 .dep.mk: $(SRCS)

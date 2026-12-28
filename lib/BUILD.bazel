@@ -1,5 +1,6 @@
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_library")
-load("@local_config_ccv//config:build_defs.bzl", "ccv_default_copts")
+load("@local_config_ccv//config:build_defs.bzl", "ccv_default_copts", "ccv_sycl_include_dirs", "ccv_sycl_linkopts", "ccv_sycl_root", "ccv_sycl_targets")
+load("//config:sycl.bzl", "sycl_library")
 
 cc_library(
 	name = "sqlite3_hdrs",
@@ -489,6 +490,36 @@ cuda_library(
 	})
 )
 
+sycl_library(
+	name = "nnc_sycl_compat",
+	srcs = glob(["nnc/sycl/*.cpp"]),
+	hdrs = glob(["nnc/sycl/*.hpp"]) + ["nnc/gpu/ccv_nnc_compat.h"],
+	compiler_root = ccv_sycl_root(),
+	targets = ccv_sycl_targets(),
+	include_dirs = ccv_sycl_include_dirs(),
+	linkopts = ccv_sycl_linkopts(),
+	device_linkopts = ["-fsycl-max-parallel-link-jobs=8"],
+	deps = [
+		":nnc_headers",
+		":ccv_output",
+		":SFMT_hdrs"
+	]
+)
+
+sycl_library(
+	name = "cmd_sycl",
+	srcs = glob(["nnc/cmd/**/*.h"]) + glob(["nnc/cmd/**/*.cpp"]),
+	compiler_root = ccv_sycl_root(),
+	targets = ccv_sycl_targets(),
+	include_dirs = ccv_sycl_include_dirs(),
+	linkopts = ccv_sycl_linkopts(),
+	device_linkopts = ["-fsycl-max-parallel-link-jobs=8"],
+	deps = [
+		":nnc_headers",
+		":nnc_sycl_compat"
+	]
+)
+
 objc_library(
 	name = "cmd_mps",
 	srcs = glob(["nnc/cmd/**/*.h"]),
@@ -616,6 +647,12 @@ cc_library(
 			":nnc_mfa_compat",
 			":nnc_mps_compat",
 			":cmd_mps"
+		],
+		"//conditions:default": []
+	}) + select({
+		"//config:have_sycl": [
+			":nnc_sycl_compat",
+			":cmd_sycl"
 		],
 		"//conditions:default": []
 	}) + select({

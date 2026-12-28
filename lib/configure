@@ -625,6 +625,10 @@ LDFLAGS
 CFLAGS
 NVCC
 CC
+SYCL_CMD_LIB
+SYCL_COMPAT_LIB
+SYCL_TARGET_FLAGS
+SYCLCC
 NV_SM_FLAGS
 MPS_CMD_LIB
 MPS_COMPAT_LIB
@@ -686,6 +690,9 @@ enable_gsl
 with_cuda
 enable_sm80
 enable_mps
+with_sycl
+with_sycl_targets
+with_onednn
 '
       ac_precious_vars='build_alias
 host_alias
@@ -1326,6 +1333,12 @@ Optional Packages:
   --without-PACKAGE       do not use PACKAGE (same as --with-PACKAGE=no)
   --with-arch             specify a particular architecture to optimize on
   --with-cuda             CUDA installation [ARG=/usr/local/cuda]
+  --with-sycl             Enable SYCL support with the oneAPI DPC++ compiler
+                          at [ARG=/opt/intel/oneapi/compiler/latest]
+  --with-sycl-targets     -fsycl-targets for ahead-of-time compilation
+                          [ARG=spir64], for example, intel_gpu_bmg_g21,spir64
+  --with-onednn           oneDNN installation built with the SYCL GPU runtime
+                          [ARG=/usr/local]
 
 Some influential environment variables:
   CC          C compiler command
@@ -2235,6 +2248,14 @@ MPS_COMPAT_LIB="mps/libnnc-compat-mps.o"
 MPS_CMD_LIB="libnnc-cmd-mps.o"
 
 NV_SM_FLAGS="-arch=sm_70 -std=c++14"
+
+SYCLCC=""
+
+SYCL_TARGET_FLAGS=""
+
+SYCL_COMPAT_LIB="sycl/libnnc-compat-sycl.o"
+
+SYCL_CMD_LIB="libnnc-cmd-sycl.o"
 
 
 # check if clang exists
@@ -4791,6 +4812,95 @@ printf "%s\n" "no" >&6; }
 	MPS_COMPAT_LIB=""
 
 	MPS_CMD_LIB=""
+
+fi
+
+# check for SYCL support
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking sycl" >&5
+printf %s "checking sycl... " >&6; }
+
+# Check whether --with-sycl was given.
+if test ${with_sycl+y}
+then :
+  withval=$with_sycl; sycl_prefix=$withval
+else $as_nop
+  sycl_prefix="no"
+fi
+
+
+# Check whether --with-sycl-targets was given.
+if test ${with_sycl_targets+y}
+then :
+  withval=$with_sycl_targets; sycl_targets=$withval
+else $as_nop
+  sycl_targets="spir64"
+fi
+
+
+# Check whether --with-onednn was given.
+if test ${with_onednn+y}
+then :
+  withval=$with_onednn; onednn_prefix=$withval
+else $as_nop
+  onednn_prefix="/usr/local"
+fi
+
+if test "$sycl_prefix" = yes; then
+	sycl_prefix="/opt/intel/oneapi/compiler/latest"
+fi
+if test "$onednn_prefix" = yes; then
+	onednn_prefix="/usr/local"
+fi
+if test "$sycl_prefix" != no; then
+	if test ! -x "$sycl_prefix/bin/icpx"; then
+		as_fn_error $? "there is no icpx in $sycl_prefix/bin" "$LINENO" 5
+	fi
+	if test -n "$CUDA_CMD_LIB" || test -n "$MPS_CMD_LIB"; then
+		as_fn_error $? "--with-sycl cannot be combined with CUDA or MPS" "$LINENO" 5
+	fi
+	{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes, $sycl_prefix" >&5
+printf "%s\n" "yes, $sycl_prefix" >&6; }
+	{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking sycl targets" >&5
+printf %s "checking sycl targets... " >&6; }
+	if test "$sycl_targets" = spir64; then
+		{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: spir64 alone, kernels are compiled at their first use (--with-sycl-targets=intel_gpu_bmg_g21,spir64 compiles them now for Arc B-series)" >&5
+printf "%s\n" "spir64 alone, kernels are compiled at their first use (--with-sycl-targets=intel_gpu_bmg_g21,spir64 compiles them now for Arc B-series)" >&6; }
+	else
+		{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $sycl_targets" >&5
+printf "%s\n" "$sycl_targets" >&6; }
+	fi
+	SYCLCC="$sycl_prefix/bin/icpx"
+
+	SYCL_TARGET_FLAGS="-fsycl-targets=$sycl_targets"
+
+	DEFINE_MACROS="$DEFINE_MACROS-D HAVE_SYCL "
+
+	# --disable-new-dtags emits DT_RPATH, which also applies to the dependencies of libdnnl.so (it has no runpath of its own).
+	MKLDFLAGS="$MKLDFLAGS-L$sycl_prefix/lib -Wl,--disable-new-dtags,-rpath,$sycl_prefix/lib -lsycl -lstdc++ "
+
+	{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking oneDNN" >&5
+printf %s "checking oneDNN... " >&6; }
+	if test "$onednn_prefix" != no && test -f "$onednn_prefix/include/oneapi/dnnl/dnnl_sycl.hpp"; then
+		{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes, $onednn_prefix" >&5
+printf "%s\n" "yes, $onednn_prefix" >&6; }
+		DEFINE_MACROS="$DEFINE_MACROS-D HAVE_ONEDNN "
+
+		CPPFLAGS="$CPPFLAGS -I$onednn_prefix/include "
+
+		MKLDFLAGS="$MKLDFLAGS-L$onednn_prefix/lib -Wl,-rpath,$onednn_prefix/lib -ldnnl "
+
+	elif test -n "$with_onednn" && test "$onednn_prefix" != no; then
+		as_fn_error $? "there is no include/oneapi/dnnl/dnnl_sycl.hpp in $onednn_prefix" "$LINENO" 5
+	else
+		{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+	fi
+else
+	{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+	SYCL_COMPAT_LIB=""
+
+	SYCL_CMD_LIB=""
 
 fi
 

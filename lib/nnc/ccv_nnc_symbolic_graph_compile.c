@@ -2,7 +2,7 @@
 #include "ccv_nnc_internal.h"
 #include "ccv_nnc_easy.h"
 #include "ccv_internal.h"
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
@@ -1337,7 +1337,7 @@ static ccv_nnc_tensor_arena_t* _ccv_nnc_tensor_arena_new(ccv_nnc_symbolic_graph_
 				PRINT(CCV_CLI_VERBOSE, "|-Skip buffer %d with size 0\n", i);
 				continue;
 			}
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 			if (memory_type == CCV_TENSOR_GPU_MEMORY)
 			{
 				const int device_id = CCV_TENSOR_GET_DEVICE_ID(buffer_type);
@@ -1345,6 +1345,10 @@ static ccv_nnc_tensor_arena_t* _ccv_nnc_tensor_arena_new(ccv_nnc_symbolic_graph_
 					tensor_arena->buffers[i].ptr = (uint8_t*)allocator.isa->alloc(buffer_type, 0, tensor_arena->buffers[i].size, allocator.context.alloc);
 				else
 					tensor_arena->buffers[i].ptr = (uint8_t*)cumalloc(device_id, tensor_arena->buffers[i].size);
+#ifdef HAVE_SYCL
+				if (!tensor_arena->buffers[i].ptr) // Out of memory. Below, a null pointer means that this is in a parent graph.
+					tensor_arena->buffers[i].ptr = (uint8_t*)cumallocfailed(device_id, tensor_arena->buffers[i].size);
+#endif
 				PRINT(CCV_CLI_VERBOSE, "|-Allocate buffer %d with ptr %p, size %lu\n", i, tensor_arena->buffers[i].ptr, (unsigned long)tensor_arena->buffers[i].size);
 			} else {
 				assert(memory_type == CCV_TENSOR_CPU_MEMORY);
@@ -4348,7 +4352,7 @@ void ccv_nnc_tensor_arena_buffer_free(ccv_nnc_tensor_arena_t* const tensor_arena
 			continue;
 		const int buffer_type = tensor_arena->buffers[i].type;;
 		const int memory_type = CCV_TENSOR_GET_MEMORY(buffer_type);
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 		const int device_id = CCV_TENSOR_GET_DEVICE_ID(buffer_type);
 		if (memory_type == CCV_TENSOR_GPU_MEMORY)
 		{

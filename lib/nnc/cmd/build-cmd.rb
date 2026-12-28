@@ -85,10 +85,15 @@ class CommandFile
 		@mps
 	end
 
+	def sycl?
+		@sycl
+	end
+
 	def initialize filename
 		@filename = filename
 		@cuda = filename.end_with? '.cu' # If the file end with cu, it is a cuda command backend
 		@mps = filename.end_with?('.m') or filename.end_with?('.mm') # If the file end with m, it is a mps command backend
+		@sycl = filename.end_with? '.cpp' # If the file end with cpp, it is a sycl command backend
 	end
 end
 
@@ -160,7 +165,7 @@ end
 
 # Find source code in subdirs.
 filenames = []
-Dir.glob("{#{ARGV.join(',')}}/**/*.{c,cu,m,mm}").each do |fn|
+Dir.glob("{#{ARGV.join(',')}}/**/*.{c,cu,m,mm,cpp}").each do |fn|
 	filenames << fn
 end
 filenames.sort!
@@ -220,9 +225,10 @@ filenames.each do |fn|
 end
 
 def config_mk command_backends, command_configs, command_files
-	cmd_srcs = command_backends.reject(&:cuda?).reject(&:mps?).map(&:filename).uniq + command_configs.reject(&:cuda?).reject(&:mps?).map(&:filename).uniq + command_files.reject(&:cuda?).reject(&:mps?).map(&:filename).uniq
+	cmd_srcs = command_backends.reject(&:cuda?).reject(&:mps?).reject(&:sycl?).map(&:filename).uniq + command_configs.reject(&:cuda?).reject(&:mps?).reject(&:sycl?).map(&:filename).uniq + command_files.reject(&:cuda?).reject(&:mps?).reject(&:sycl?).map(&:filename).uniq
 	cuda_cmd_srcs = command_backends.select(&:cuda?).map(&:filename).uniq + command_configs.select(&:cuda?).map(&:filename).uniq + command_files.select(&:cuda?).map(&:filename).uniq
 	mps_cmd_srcs = command_backends.select(&:mps?).map(&:filename).uniq + command_configs.select(&:mps?).map(&:filename).uniq + command_files.select(&:mps?).map(&:filename).uniq
+	sycl_cmd_srcs = command_backends.select(&:sycl?).map(&:filename).uniq + command_configs.select(&:sycl?).map(&:filename).uniq + command_files.select(&:sycl?).map(&:filename).uniq
 	config_mk = ERB.new File.read('config.mk.erb')
 	config_mk.result binding
 end

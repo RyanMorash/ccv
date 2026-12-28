@@ -66,7 +66,7 @@ static void _ccv_nnc_batch_norm_tensor_auto_back(const ccv_nnc_cmd_param_t cmd, 
 }
 
 REGISTER_COMMAND(CCV_NNC_BATCH_NORM_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_batch_norm_cpu_ref.c, gpu/ccv_nnc_batch_norm_gpu_cudnn.cu)
+	FIND_BACKEND(ccv_nnc_batch_norm_cpu_ref.c, gpu/ccv_nnc_batch_norm_gpu_cudnn.cu, sycl/ccv_nnc_batch_norm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_batch_norm_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_batch_norm_tensor_auto_forw;
@@ -74,7 +74,7 @@ REGISTER_COMMAND(CCV_NNC_BATCH_NORM_FORWARD)(ccv_nnc_cmd_registry_t* const regis
 }
 
 REGISTER_COMMAND(CCV_NNC_BATCH_NORM_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_batch_norm_cpu_ref.c, gpu/ccv_nnc_batch_norm_gpu_cudnn.cu)
+	FIND_BACKEND(ccv_nnc_batch_norm_cpu_ref.c, gpu/ccv_nnc_batch_norm_gpu_cudnn.cu, sycl/ccv_nnc_batch_norm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_batch_norm_back_bitmask;
 	registry->tensor_auto = _ccv_nnc_batch_norm_tensor_auto_back;
@@ -166,14 +166,14 @@ static void _ccv_nnc_layer_norm_tensor_auto_back(const ccv_nnc_cmd_param_t cmd, 
 }
 
 REGISTER_COMMAND(CCV_NNC_LAYER_NORM_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_layer_norm_cpu_ref.c, gpu/ccv_nnc_layer_norm_gpu_cudnn.cu, mps/ccv_nnc_layer_norm_mps.m)
+	FIND_BACKEND(ccv_nnc_layer_norm_cpu_ref.c, gpu/ccv_nnc_layer_norm_gpu_cudnn.cu, mps/ccv_nnc_layer_norm_mps.m, sycl/ccv_nnc_layer_norm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_layer_norm_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_layer_norm_tensor_auto_forw;
 }
 
 REGISTER_COMMAND(CCV_NNC_LAYER_NORM_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_layer_norm_cpu_ref.c, gpu/ccv_nnc_layer_norm_gpu_cudnn.cu, mps/ccv_nnc_layer_norm_mps.m)
+	FIND_BACKEND(ccv_nnc_layer_norm_cpu_ref.c, gpu/ccv_nnc_layer_norm_gpu_cudnn.cu, mps/ccv_nnc_layer_norm_mps.m, sycl/ccv_nnc_layer_norm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_layer_norm_back_bitmask;
 	registry->tensor_auto = _ccv_nnc_layer_norm_tensor_auto_back;
@@ -267,14 +267,14 @@ static void _ccv_nnc_group_norm_tensor_auto_back(const ccv_nnc_cmd_param_t cmd, 
 }
 
 REGISTER_COMMAND(CCV_NNC_GROUP_NORM_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_group_norm_cpu_ref.c, gpu/ccv_nnc_group_norm_gpu_cudnn.cu, mps/ccv_nnc_group_norm_mps.m)
+	FIND_BACKEND(ccv_nnc_group_norm_cpu_ref.c, gpu/ccv_nnc_group_norm_gpu_cudnn.cu, mps/ccv_nnc_group_norm_mps.m, sycl/ccv_nnc_group_norm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_group_norm_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_group_norm_tensor_auto_forw;
 }
 
 REGISTER_COMMAND(CCV_NNC_GROUP_NORM_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_group_norm_cpu_ref.c, gpu/ccv_nnc_group_norm_gpu_cudnn.cu, mps/ccv_nnc_group_norm_mps.m)
+	FIND_BACKEND(ccv_nnc_group_norm_cpu_ref.c, gpu/ccv_nnc_group_norm_gpu_cudnn.cu, mps/ccv_nnc_group_norm_mps.m, sycl/ccv_nnc_group_norm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_group_norm_back_bitmask;
 	registry->tensor_auto = _ccv_nnc_group_norm_tensor_auto_back;
@@ -354,14 +354,14 @@ static void _ccv_nnc_rmsnorm_tensor_auto_back(const ccv_nnc_cmd_param_t cmd, con
 }
 
 REGISTER_COMMAND(CCV_NNC_RMSNORM_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_rmsnorm_cpu_ref.c, gpu/ccv_nnc_rmsnorm_gpu_cudnn.cu, mps/ccv_nnc_rmsnorm_mps.m)
+	FIND_BACKEND(ccv_nnc_rmsnorm_cpu_ref.c, gpu/ccv_nnc_rmsnorm_gpu_cudnn.cu, mps/ccv_nnc_rmsnorm_mps.m, sycl/ccv_nnc_rmsnorm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_rmsnorm_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_rmsnorm_tensor_auto_forw;
 }
 
 REGISTER_COMMAND(CCV_NNC_RMSNORM_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)
-	FIND_BACKEND(ccv_nnc_rmsnorm_cpu_ref.c, gpu/ccv_nnc_rmsnorm_gpu_cudnn.cu, mps/ccv_nnc_rmsnorm_mps.m)
+	FIND_BACKEND(ccv_nnc_rmsnorm_cpu_ref.c, gpu/ccv_nnc_rmsnorm_gpu_cudnn.cu, mps/ccv_nnc_rmsnorm_mps.m, sycl/ccv_nnc_rmsnorm_sycl.cpp)
 {
 	registry->bitmask = _ccv_nnc_rmsnorm_back_bitmask;
 	registry->tensor_auto = _ccv_nnc_rmsnorm_tensor_auto_back;

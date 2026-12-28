@@ -4,7 +4,7 @@
 #include "ccv_internal.h"
 #include "_ccv_cnnp_model.h"
 #include "3rdparty/sqlite3/sqlite3.h"
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #endif
 

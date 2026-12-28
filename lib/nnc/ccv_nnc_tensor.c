@@ -1,7 +1,7 @@
 #include "ccv_nnc.h"
 #include "ccv_nnc_easy.h"
 #include "ccv_nnc_internal.h"
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
@@ -44,11 +44,18 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new(const void* const ptr, const ccv_nnc_tensor
 	}
 	const size_t tensor_hdr_size = (sizeof(ccv_nnc_tensor_t) + 63) & -64;
 	const size_t size = ccv_nnc_tensor_data_size(params);
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	if (CCV_TENSOR_GET_MEMORY(params.type) == CCV_TENSOR_GPU_MEMORY)
 	{
 		tensor = (ccv_nnc_tensor_t*)ccmalloc(sizeof(ccv_nnc_tensor_t));
 		assert(CCV_TENSOR_GET_DEVICE(params.type) != CCV_COMPUTE_DEVICE_ANY);
+#ifdef HAVE_SYCL
+		// Weights that don't fit stay in system memory. If that is short too, try the GPU after all.
+		void* const managed = size > 0 && cuweightsreading() && !cuweightsfit(CCV_TENSOR_GET_DEVICE_ID(params.type), size) ? cumallocmanaged(CCV_TENSOR_GET_DEVICE_ID(params.type), size) : 0;
+		if (managed)
+			tensor->data.u8 = (uint8_t*)managed;
+		else
+#endif
 		if (size > 0)
 			tensor->data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
 		else
@@ -121,7 +128,7 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new_from_file(const ccv_nnc_tensor_param_t para
 	} else // This won't be recognized by ccv_dense_matrix_t
 		tensor->type = CCV_NO_DATA_ALLOC | CCV_MATRIX_DENSE | CCV_GET_DATA_TYPE(params.datatype);
 	const size_t size = ccv_nnc_tensor_data_size(params);
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	if (CCV_TENSOR_GET_MEMORY(params.type) == CCV_TENSOR_GPU_MEMORY)
 	{
 		// Remove this flag so it can be deallocated as usual.
@@ -130,20 +137,42 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new_from_file(const ccv_nnc_tensor_param_t para
 		if (size > 0)
 		{
 			void* ptr = 0;
-			// This is not supported yet on CUDA.
+#ifdef HAVE_SYCL
+			int fd = cufileopen(filename, offset, ccv_nnc_tensor_data_size_without_padding(params));
+			if (fd < 0) // Commands return an error for this tensor.
+			{
+				tensor->data.u8 = (uint8_t*)cumallocfailed(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
+				return tensor;
+			}
+#endif
+			// Managed memory, only the pages or copies that are in use are on the GPU.
 			if (flags & CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND)
 				ptr = cumallocmanaged(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
+#ifdef HAVE_SYCL
+			else if (!cuweightsfit(CCV_TENSOR_GET_DEVICE_ID(params.type), size))
+				ptr = cumallocmanaged(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
+#endif
 			if (ptr) // If allocated successfully. Otherwise we go through the fallback path.
 			{
 				tensor->data.u8 = (uint8_t*)ptr;
+#ifndef HAVE_SYCL
 				int fd = open(filename, O_RDONLY, 0);
+#endif
 				cufileread(fd, offset, tensor->data.u8, size);
 				close(fd);
 				cumemadvisereadmostly(CCV_TENSOR_GET_DEVICE_ID(params.type), tensor->data.u8, size);
 				tensor->type |= CCV_MAPPED_MEM; // This denotes the tensor is mapped to CPU, and would prefer a explicit prefetch call.
 			} else {
 				tensor->data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
+#ifdef HAVE_SYCL
+				if (!tensor->data.u8) // Out of memory, that is reported already. Commands return an error for a tensor without memory.
+				{
+					close(fd);
+					return tensor;
+				}
+#else
 				int fd = open(filename, O_RDONLY, 0);
+#endif
 				cufileread(fd, offset, tensor->data.u8, size);
 				close(fd);
 			}
@@ -205,12 +234,16 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new_from_raw(const ccv_nnc_tensor_param_t param
 {
 	ccv_nnc_tensor_t* tensor = ccv_nnc_tensor_new(0, params, flags);
 	const size_t size = ccv_min(ccv_nnc_tensor_data_size_without_padding(params), buf_size);
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	if (CCV_TENSOR_GET_MEMORY(params.type) == CCV_TENSOR_GPU_MEMORY)
 	{
 		// Remove this flag so it can be deallocated as usual.
 		tensor->type &= ~CCV_NO_DATA_ALLOC;
 		assert(CCV_TENSOR_GET_DEVICE(params.type) != CCV_COMPUTE_DEVICE_ANY);
+#ifdef HAVE_SYCL
+		if (!tensor->data.u8) // Empty, or out of memory. Commands return an error for the latter.
+			return tensor;
+#endif
 		if (size > 0)
 			cumemcpy(tensor->data.u8, tensor->info.type, bufptr, CCV_TENSOR_CPU_MEMORY, size);
 		else
@@ -259,7 +292,7 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_resize(ccv_nnc_tensor_t* const tensor, const cc
 	const size_t size = ccv_nnc_tensor_data_size(params);
 	const int tfb = (CCV_TENSOR_GET_MEMORY(params.type) == CCV_TENSOR_CPU_MEMORY && params.format == CCV_TENSOR_FORMAT_NHWC && params.dim[2] > 0 && params.dim[2] <= CCV_MAX_CHANNEL && params.dim[0] > 0 && params.dim[1] > 0 && params.dim[3] == 0);
 	tensor->info = params;
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	const int pinned_mem = (tensor->type & CCV_PINNED_MEM);
 #endif
 	if (tfb)
@@ -271,7 +304,7 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_resize(ccv_nnc_tensor_t* const tensor, const cc
 		tensor->type = CCV_UNMANAGED | CCV_MATRIX_DENSE | CCV_GET_DATA_TYPE(params.datatype);
 	if (size <= tensor->data_size) // Nothing.
 	{
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 		if (pinned_mem)
 			tensor->type |= CCV_PINNED_MEM;
 #endif
@@ -279,7 +312,7 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_resize(ccv_nnc_tensor_t* const tensor, const cc
 	}
 	ccv_nnc_tensor_t* new_tensor = tensor;
 	const size_t tensor_hdr_size = (sizeof(ccv_nnc_tensor_t) + 63) & -64;
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	if (CCV_TENSOR_GET_MEMORY(params.type) == CCV_TENSOR_GPU_MEMORY)
 	{
 		assert(CCV_TENSOR_GET_DEVICE(params.type) != CCV_COMPUTE_DEVICE_ANY);
@@ -316,7 +349,7 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_resize(ccv_nnc_tensor_t* const tensor, const cc
 	new_tensor->data.u8 = (uint8_t*)new_tensor + tensor_hdr_size;
 #endif
 	new_tensor->data_size = size;
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	if (pinned_mem)
 		ccv_nnc_tensor_pin_memory(new_tensor);
 #endif
@@ -356,7 +389,7 @@ ccv_nnc_tensor_t ccv_nnc_tensor(const void* const ptr, const ccv_nnc_tensor_para
 
 int ccv_nnc_tensor_pin_memory(ccv_nnc_tensor_t* const tensor)
 {
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	assert(CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_CPU_MEMORY);
 	if (!(tensor->type & CCV_PINNED_MEM) && tensor->data_size)
 	{
@@ -378,7 +411,7 @@ void ccv_nnc_tensor_free(ccv_nnc_tensor_t* const tensor)
 		const size_t size = ccv_nnc_tensor_data_size(tensor->info);
 		munmap(tensor->data.u8, size);
 	}
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL)
 	if (tensor->type & CCV_PINNED_MEM)
 		cuunregister(tensor->data.u8);
 	if (CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_GPU_MEMORY &&

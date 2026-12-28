@@ -413,7 +413,7 @@ static inline size_t ccv_nnc_tensor_data_size_without_padding(const ccv_nnc_tens
 static inline size_t ccv_nnc_tensor_data_size(const ccv_nnc_tensor_param_t params)
 {
 	ssize_t data_size = ccv_nnc_tensor_data_size_without_padding(params);
-#ifdef HAVE_CUDA // For CUDA, we align to 128-bytes.
+#if defined(HAVE_CUDA) || defined(HAVE_SYCL) // For CUDA and SYCL, we align to 128-bytes.
 	if (CCV_TENSOR_GET_MEMORY(params.type) == CCV_TENSOR_GPU_MEMORY)
 		return ((data_size + 127) & -128);
 	else
