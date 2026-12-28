@@ -17,6 +17,15 @@ TARGETS += relative_bias_attention.tests attention_residual.tests message_gate.t
 
 TARGETS += tmcq_mps.tests tmcq_cuda.tests tmcq_codebook_paths_mps.tests ftq.tests ftq_mps.tests
 
+ifneq ($(SYCL_COMPAT_LIB),)
+	TARGETS += sycl.runtime.tests sycl.error.tests sycl.offload.tests sycl.util.tests sycl.blas.tests sycl.gemm.tests sycl.ew.tests sycl.convolution.tests sycl.attention.tests sycl.norm.tests sycl.activation.tests sycl.pool.tests sycl.index.tests sycl.reduce.tests sycl.random.tests sycl.models.tests
+	# Run the tests for CUDA on SYCL, and with SYCL_ALIAS_MPS=1 the ones for MPS too.
+	CFLAGS += -include ccv_nnc_sycl_backend_alias.h
+ifneq ($(SYCL_ALIAS_MPS),)
+	CFLAGS += -D CCV_NNC_SYCL_ALIAS_MPS
+endif
+endif
+
 TARGET_SRCS := $(patsubst %,%.c,$(TARGETS))
 
 .PRECIOUS: $(patsubst %,%.o,$(TARGETS))
@@ -31,6 +40,14 @@ all: $(TARGETS)
 
 test:
 	@for test in $(TARGETS) ; do LLVM_PROFILE_FILE="$$test.profraw" ./"$$test" || exit ; done
+
+ifneq ($(SYCL_COMPAT_LIB),)
+.PHONY: cases
+
+# Each case in its own process, for example make cases CASES="-k gemm sycl.gemm.tests cublas.tests".
+cases: $(if $(filter %.tests,$(CASES)),$(filter %.tests,$(CASES)),$(TARGETS))
+	./run-cases.py $(CASES)
+endif
 
 clean:
 	${MAKE} clean -C ../../../lib ; rm -f *.o $(TARGETS)

@@ -479,3 +479,266 @@ cc_binary(
     copts = ccv_default_copts(),
     deps = ["//test:case", "//lib:nnc"],
 )
+
+cc_binary(
+	name = "sycl.runtime.tests",
+	srcs = ["sycl.runtime.tests.c"],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.error.tests",
+	srcs = ["sycl.error.tests.c"],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.offload.tests",
+	srcs = ["sycl.offload.tests.c"],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.util.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.util.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.blas.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.blas.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.gemm.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.gemm.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.ew.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.ew.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.convolution.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.convolution.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.attention.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.attention.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.norm.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.norm.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.activation.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.activation.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.pool.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.pool.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.index.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.index.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.reduce.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.reduce.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.random.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.random.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
+	name = "sycl.models.tests",
+	srcs = [
+		"nnc_parity.h",
+		"sycl.models.tests.c"
+	],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)

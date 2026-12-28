@@ -496,8 +496,11 @@ static double _cublas_scaled_gemm_max_rel_diff(const int datatype, const int for
 		else
 			_cublas_scaled_gemm_hadamard_256(datatype, w_f, (size_t)n * k);
 	}
+#ifndef HAVE_SYCL
+	// oneDNN takes the int8 weights and their scales, thus, there is no fallback that rounds the product to the datatype.
 	if (!fast_path)
 		_cublas_scaled_gemm_round(datatype, w_f, n * k);
+#endif
 	if (fast_path && rows > 4)
 		for (i = 0; i < rows; i++)
 		{
