@@ -134,6 +134,11 @@ private:
 
 // MARK - Workspace
 
+// The log only gets the first few of these.
+struct ccv_nnc_sycl_no_memory_t : public std::runtime_error {
+	using std::runtime_error::runtime_error;
+};
+
 // A stream has one workspace, asking for a larger one invalidates the pointer from before. Reserve everything the command
 // needs first, then commit once.
 struct ccv_nnc_sycl_workspace_t {
@@ -151,7 +156,7 @@ struct ccv_nnc_sycl_workspace_t {
 			return;
 		data = (uint8_t*)ccv_nnc_stream_context_get_workspace(stream_context, size, CCV_TENSOR_GPU_MEMORY);
 		if (!data)
-			throw std::runtime_error("cannot allocate the workspace");
+			throw ccv_nnc_sycl_no_memory_t("cannot allocate the workspace");
 	}
 	template<typename T>
 	T* at(const size_t offset) const

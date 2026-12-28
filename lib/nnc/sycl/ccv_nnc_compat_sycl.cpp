@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #ifdef HAVE_ONEDNN
 #include <oneapi/dnnl/dnnl_version_hash.h>
@@ -56,6 +58,18 @@ struct ccv_nnc_sycl_offload_t {
 	explicit ccv_nnc_sycl_offload_t(const sycl::queue& queue) : queue(queue), managed_size(0), data(0), size(0), head(0), limit(SIZE_MAX), refused(SIZE_MAX) {}
 };
 
+// Memory that was freed, for the next allocations. See Allocation below, all of this needs alloc_mutex.
+struct ccv_nnc_sycl_pool_t {
+	struct block_t {
+		void* ptr;
+		std::chrono::steady_clock::time_point freed;
+	};
+	std::multimap<size_t, block_t> blocks; // By the size.
+	size_t size = 0; // The sum over all blocks.
+	size_t held = 0; // What the driver didn't give back to the device yet when it got it from us.
+	std::chrono::steady_clock::time_point held_since; // The last time.
+};
+
 // There is one context per device. A dependency between two devices aborts inside the driver if they share a context, while it
 // works across contexts. Also see _ccv_nnc_sycl_context_new.
 struct ccv_nnc_sycl_device_t {
@@ -69,7 +83,8 @@ struct ccv_nnc_sycl_device_t {
 	size_t memory_size;
 	int has_free_memory;
 	std::mutex alloc_mutex; // Checking the free memory and allocating has to be one step.
-	size_t allocated;
+	size_t allocated; // Without what is in the pool.
+	ccv_nnc_sycl_pool_t pool;
 	std::mutex staging_mutex;
 	uint8_t* staging[2];
 	ccv_nnc_sycl_offload_t offload;
@@ -172,9 +187,14 @@ static void _ccv_nnc_sycl_device_wait(ccv_nnc_sycl_device_t& device)
 // A host task occupies a thread of the SYCL runtime from the time it is submitted to the time its dependencies finish, and there
 // is only one such thread by default. Then a callback on one stream waits for the slowest stream. This has to be set before
 // anything uses SYCL, and before there are other threads.
-__attribute__((constructor, unused)) static void _ccv_nnc_sycl_host_task_thread_count(void)
+__attribute__((constructor, unused)) static void _ccv_nnc_sycl_environment(void)
 {
 	setenv("SYCL_QUEUE_THREAD_POOL_SIZE", "8", 0);
+	// If the driver sees a single GPU, it keeps up to 8% of its memory for 10s after we freed it, and there is no call to get that
+	// back. Everybody who asks how much memory is free, us included, then gets a number that is too low. We have our own pool, turn this
+	// one off (SvmAllocationCache in compute-runtime). The driver only looks at the second variable because of the first one.
+	setenv("NEOReadDebugKeys", "1", 0);
+	setenv("ExperimentalEnableDeviceAllocationCache", "0", 0);
 }
 
 // Everything global is leaked on purpose, other threads can still use it when the process exits.
@@ -326,6 +346,45 @@ static void _ccv_nnc_sycl_device_lost(const char* const where, const char* const
 		_exit(CCV_NNC_SYCL_EXIT_DEVICE_LOST);
 }
 
+// A tensor that doesn't fit makes thousands of allocations and commands fail after it. Only the first few of these are printed, then the
+// 10th, the 100th ... It counts from 0 again once nothing has failed for a while. An allocation that succeeds is no reason to start again:
+// small ones still do that between the ones that fail.
+struct ccv_nnc_sycl_failures_t {
+	std::mutex mutex;
+	int count = 0;
+	std::chrono::steady_clock::time_point last;
+	// Returns whether to print this one, and what to print after it.
+	bool add(char* const suffix, const size_t size)
+	{
+		const auto now = std::chrono::steady_clock::now();
+		std::lock_guard<std::mutex> lock(mutex);
+		if (count && now - last > std::chrono::seconds(10))
+			count = 0;
+		last = now;
+		if (count < INT_MAX)
+			++count;
+		int power = 10;
+		while (count > power && power < 1000000000)
+			power *= 10;
+		suffix[0] = 0;
+		if (count == 3)
+			snprintf(suffix, size, " (3 times, only the 10th, 100th ... are printed from here on)");
+		else if (count == power)
+			snprintf(suffix, size, " (%d times)", count);
+		return count <= 3 || count == power;
+	}
+};
+
+// Everything that goes wrong in this place for this reason counts together.
+static ccv_nnc_sycl_failures_t& _ccv_nnc_sycl_failures(const std::string& reason)
+{
+	static std::mutex* const mutex = new std::mutex();
+	static std::map<std::string, ccv_nnc_sycl_failures_t>* const failures = new std::map<std::string, ccv_nnc_sycl_failures_t>();
+	std::lock_guard<std::mutex> lock(*mutex);
+	const auto it = failures->find(reason);
+	return it == failures->end() && failures->size() >= 256 ? (*failures)[""] : (*failures)[reason];
+}
+
 // Every error ends up here. Prints one line and returns the kind of error, unless the GPU is lost, which ends the process by default.
 static int _ccv_nnc_sycl_report(const char* const where, const std::exception& e, const int device)
 {
@@ -353,7 +412,9 @@ static int _ccv_nnc_sycl_report(const char* const where, const std::exception& e
 		_ccv_nnc_sycl_device_lost(where, what, lost_device >= 0 ? lost_device : device);
 	}
 	static const char* const names[] = { "", "the GPU is lost, ", "out of memory, ", "out of device memory, ", "out of host memory, ", "out of resources, " };
-	fprintf(stderr, "[ccv_nnc] %s: %s%s%s\n", where, names[kind], prefix, what);
+	char suffix[96];
+	if (_ccv_nnc_sycl_failures(std::string(where) + ": " + what).add(suffix, sizeof(suffix)))
+		fprintf(stderr, "[ccv_nnc] %s: %s%s%s%s\n", where, names[kind], prefix, what, suffix);
 	return kind;
 }
 
@@ -427,6 +488,7 @@ struct ccv_nnc_sycl_memory_t {
 	int device;
 	int refcount;
 	uintptr_t base;
+	size_t capacity; // Of the block on the device, that can be a bit more than the size.
 };
 
 static std::mutex g_memory_mutex;
@@ -452,10 +514,10 @@ static bool _ccv_nnc_sycl_find_memory(const void* const ptr, ccv_nnc_sycl_memory
 	return true;
 }
 
-static void _ccv_nnc_sycl_add_memory(const void* const ptr, const size_t size, const int kind, const int device)
+static void _ccv_nnc_sycl_add_memory(const void* const ptr, const size_t size, const int kind, const int device, const size_t capacity = 0)
 {
 	std::lock_guard<std::mutex> lock(g_memory_mutex);
-	_ccv_nnc_sycl_memories()[(uintptr_t)ptr] = { size, kind, device, 1, (uintptr_t)ptr };
+	_ccv_nnc_sycl_memories()[(uintptr_t)ptr] = { size, kind, device, 1, (uintptr_t)ptr, ccv_max(size, capacity) };
 }
 
 static bool _ccv_nnc_sycl_remove_memory(const void* const ptr, const int kind, ccv_nnc_sycl_memory_t* const memory)
@@ -573,44 +635,257 @@ static size_t _ccv_nnc_sycl_reserved_memory(void)
 	return reserved;
 }
 
-static size_t _ccv_nnc_sycl_free_memory(ccv_nnc_sycl_device_t& device)
+// Allocating and freeing takes the driver 0.1 to 0.3ms for each block, whatever its size, and a request makes thousands of these. Hence,
+// a block that is freed stays with us for a few seconds, and an allocation of about the same size gets it. This is what the pool can do:
+// - It is free memory. Everything here that asks how much there is counts it, and it goes back to the driver, largest blocks first,
+//   before an allocation fails.
+// - Only what no kernel uses any more goes into it, cufree waits for the device before.
+// - It never has more than a part of the memory of the device, and takes nothing while the device is almost full.
+static constexpr size_t CCV_NNC_SYCL_DRIVER_POOL_SIZE = (size_t)4 << 20; // SYCL keeps some blocks up to this size on its own.
+static constexpr std::chrono::seconds CCV_NNC_SYCL_POOL_DURATION(10); // Blocks that nobody asked for go back to the driver.
+static constexpr std::chrono::seconds CCV_NNC_SYCL_HELD_DURATION(12);
+
+static size_t _ccv_nnc_sycl_pool_limit(const ccv_nnc_sycl_device_t& device)
+{
+	static const long long limit = [] {
+		const char* const value = getenv("CCV_SYCL_POOL_MEMORY_MB");
+		char* end = 0;
+		const long long mb = value ? strtoll(value, &end, 10) : 0;
+		return value && end != value && mb >= 0 ? mb << 20 : -1;
+	}();
+	return limit >= 0 ? (size_t)limit : device.memory_size / 8;
+}
+
+// What nobody uses at this moment, not us, and no other process either. The functions from here on need alloc_mutex.
+static size_t _ccv_nnc_sycl_unused_memory(const ccv_nnc_sycl_device_t& device)
 {
 	if (device.has_free_memory)
 		return device.device.get_info<sycl::ext::intel::info::device::free_memory>();
-	return device.memory_size - ccv_min(device.memory_size, device.allocated);
+	return device.memory_size - ccv_min(device.memory_size, device.allocated + device.pool.size);
+}
+
+// What an allocation can get, _ccv_nnc_sycl_malloc makes this true.
+static size_t _ccv_nnc_sycl_free_memory(ccv_nnc_sycl_device_t& device)
+{
+	if (device.pool.held && std::chrono::steady_clock::now() - device.pool.held_since > CCV_NNC_SYCL_HELD_DURATION)
+		device.pool.held = 0;
+	return ccv_min(device.memory_size, _ccv_nnc_sycl_unused_memory(device) + device.pool.size + device.pool.held);
+}
+
+static void _ccv_nnc_sycl_release(ccv_nnc_sycl_device_t& device, void* const ptr, const size_t capacity)
+{
+	const bool is_checked = device.has_free_memory && capacity > CCV_NNC_SYCL_DRIVER_POOL_SIZE;
+	const size_t before = is_checked ? _ccv_nnc_sycl_unused_memory(device) : 0;
+	sycl::free(ptr, device.context);
+	// Not every driver listens to what we set in _ccv_nnc_sycl_environment.
+	if (is_checked && _ccv_nnc_sycl_unused_memory(device) < before + capacity / 2)
+	{
+		device.pool.held += capacity;
+		device.pool.held_since = std::chrono::steady_clock::now();
+	}
+}
+
+static void _ccv_nnc_sycl_pool_release(ccv_nnc_sycl_device_t& device, const std::multimap<size_t, ccv_nnc_sycl_pool_t::block_t>::iterator it)
+{
+	const size_t capacity = it->first;
+	void* const ptr = it->second.ptr;
+	device.pool.size -= capacity;
+	device.pool.blocks.erase(it);
+	_ccv_nnc_sycl_release(device, ptr, capacity);
+}
+
+// Gives the blocks back that nobody asked for in a while, an idle process shouldn't keep them.
+struct ccv_nnc_sycl_trimmer_t {
+	std::mutex mutex;
+	std::condition_variable wake;
+	bool has_blocks = false;
+	std::atomic<int> is_ending{0}; // The driver goes away when the process exits, nothing can be freed after that.
+};
+
+static ccv_nnc_sycl_trimmer_t& _ccv_nnc_sycl_trimmer(void)
+{
+	static ccv_nnc_sycl_trimmer_t* const trimmer = new ccv_nnc_sycl_trimmer_t();
+	return *trimmer;
+}
+
+// Returns whether there are blocks left. Takes alloc_mutex on its own, and only for a few blocks at a time.
+static bool _ccv_nnc_sycl_pool_trim(ccv_nnc_sycl_device_t& device)
+{
+	while (1)
+	{
+		std::lock_guard<std::mutex> lock(device.alloc_mutex);
+		const auto now = std::chrono::steady_clock::now();
+		int count = 0;
+		auto it = device.pool.blocks.begin();
+		while (it != device.pool.blocks.end() && count < 4)
+		{
+			const auto block = it++;
+			if (now - block->second.freed < CCV_NNC_SYCL_POOL_DURATION)
+				continue;
+			if (_ccv_nnc_sycl_trimmer().is_ending)
+				return false;
+			_ccv_nnc_sycl_pool_release(device, block);
+			++count;
+		}
+		if (it == device.pool.blocks.end())
+			return !device.pool.blocks.empty();
+	}
+}
+
+static void _ccv_nnc_sycl_trimmer_run(void)
+{
+	ccv_nnc_sycl_trimmer_t& trimmer = _ccv_nnc_sycl_trimmer();
+	while (1)
+	{
+		{
+			std::unique_lock<std::mutex> lock(trimmer.mutex);
+			trimmer.wake.wait(lock, [&] { return trimmer.has_blocks; });
+			trimmer.has_blocks = false;
+		}
+		bool has_blocks = true;
+		while (has_blocks)
+		{
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+			has_blocks = false;
+			for (ccv_nnc_sycl_device_t* const device : _ccv_nnc_sycl_devices())
+				try {
+					has_blocks = _ccv_nnc_sycl_pool_trim(*device) || has_blocks;
+				} catch (const std::exception&) { // The device is lost. The next command finds out, and says so.
+				}
+		}
+	}
+}
+
+static void _ccv_nnc_sycl_trimmer_start(void)
+{
+	(void)_ccv_nnc_sycl_trimmer();
+	std::thread(_ccv_nnc_sycl_trimmer_run).detach();
+	// This comes after the driver was loaded, thus, it runs before the driver goes away.
+	atexit([] {
+		_ccv_nnc_sycl_trimmer().is_ending = 1;
+		int i;
+		for (ccv_nnc_sycl_device_t* const device : _ccv_nnc_sycl_devices())
+			for (i = 0; i < 1000; i++) // If it is about to free something, let it finish.
+			{
+				if (device->alloc_mutex.try_lock())
+				{
+					device->alloc_mutex.unlock();
+					break;
+				}
+				usleep(1000);
+			}
+	});
+}
+
+// Returns false if this block should go back to the driver.
+static bool _ccv_nnc_sycl_pool_put(ccv_nnc_sycl_device_t& device, void* const ptr, const size_t capacity)
+{
+	const size_t limit = _ccv_nnc_sycl_pool_limit(device);
+	// If the device is almost full, somebody may wait for this memory, that can be another process.
+	if (capacity > limit || _ccv_nnc_sycl_unused_memory(device) < device.memory_size / 8)
+		return false;
+	// Many small blocks save more time than a few large ones.
+	while (device.pool.size + capacity > limit)
+	{
+		const auto largest = std::prev(device.pool.blocks.end());
+		if (largest->first <= capacity)
+			return false;
+		_ccv_nnc_sycl_pool_release(device, largest);
+	}
+	static std::once_flag once;
+	std::call_once(once, _ccv_nnc_sycl_trimmer_start);
+	const bool was_empty = device.pool.blocks.empty();
+	device.pool.blocks.insert({ capacity, { ptr, std::chrono::steady_clock::now() } });
+	device.pool.size += capacity;
+	if (was_empty)
+	{
+		ccv_nnc_sycl_trimmer_t& trimmer = _ccv_nnc_sycl_trimmer();
+		std::lock_guard<std::mutex> lock(trimmer.mutex);
+		trimmer.has_blocks = true;
+		trimmer.wake.notify_one();
+	}
+	return true;
+}
+
+// The smallest block that is large enough, unless that wastes more than an eighth of what was asked for. Of several, the last one that
+// was freed, the others can go back to the driver then.
+static void* _ccv_nnc_sycl_pool_take(ccv_nnc_sycl_device_t& device, const size_t size, size_t* const capacity)
+{
+	auto it = device.pool.blocks.lower_bound(size);
+	if (it == device.pool.blocks.end() || it->first - size > size / 8)
+		return 0;
+	it = std::prev(device.pool.blocks.upper_bound(it->first));
+	void* const ptr = it->second.ptr;
+	*capacity = it->first;
+	device.pool.size -= it->first;
+	device.pool.blocks.erase(it);
+	return ptr;
 }
 
 // The driver happily allocates more than the device has. Everything then pages through system memory and runs around 70 times
-// slower, therefore, we have to say no.
+// slower, therefore, we have to say no. This only says no after the pool is empty.
 static void* _ccv_nnc_sycl_malloc(const int device, const size_t size, size_t* const free_size)
 {
 	ccv_nnc_sycl_device_t& sycl_device = _ccv_nnc_sycl_device(device);
+	const size_t reserved = _ccv_nnc_sycl_reserved_memory();
+	const auto is_enough = [&](const size_t available) { return available >= size && available - size >= reserved; };
 	void* ptr = 0;
+	size_t capacity = size;
 	{
-		std::lock_guard<std::mutex> lock(sycl_device.alloc_mutex);
-		*free_size = _ccv_nnc_sycl_free_memory(sycl_device);
-		if (*free_size < size || *free_size - size < _ccv_nnc_sycl_reserved_memory())
-			return 0;
-		try {
-			ptr = sycl::malloc_device(size, sycl_device.device, sycl_device.context);
-		} catch (const sycl::exception& e) {
-			if (ccv_nnc_sycl_error_kind(e.what()) == CCV_NNC_SYCL_ERROR_DEVICE_LOST)
-				throw;
-		}
+		std::unique_lock<std::mutex> lock(sycl_device.alloc_mutex);
+		if (is_enough(_ccv_nnc_sycl_free_memory(sycl_device)))
+			ptr = _ccv_nnc_sycl_pool_take(sycl_device, size, &capacity);
 		if (!ptr)
-			return 0;
-		sycl_device.allocated += size;
+		{
+			while (!is_enough(*free_size = _ccv_nnc_sycl_unused_memory(sycl_device)))
+			{
+				if (!sycl_device.pool.blocks.empty())
+				{
+					_ccv_nnc_sycl_pool_release(sycl_device, std::prev(sycl_device.pool.blocks.end()));
+					continue;
+				}
+				if (!sycl_device.pool.held || !is_enough(_ccv_nnc_sycl_free_memory(sycl_device)))
+					return 0;
+				static std::atomic<int> reported(0);
+				if (!reported.exchange(1))
+					fprintf(stderr, "[ccv_nnc] the driver keeps %.1f MiB that are freed already, waiting for these (NEOReadDebugKeys=1 ExperimentalEnableDeviceAllocationCache=0 turns that off)\n", sycl_device.pool.held / 1048576.);
+				lock.unlock();
+				usleep(5000);
+				lock.lock();
+			}
+			while (1)
+			{
+				try {
+					ptr = sycl::malloc_device(size, sycl_device.device, sycl_device.context);
+				} catch (const sycl::exception& e) {
+					if (ccv_nnc_sycl_error_kind(e.what()) == CCV_NNC_SYCL_ERROR_DEVICE_LOST)
+						throw;
+				}
+				if (ptr)
+				{
+					if (sycl_device.pool.held && _ccv_nnc_sycl_unused_memory(sycl_device) + size / 2 > *free_size) // We got what it held.
+						sycl_device.pool.held -= ccv_min(sycl_device.pool.held, size);
+					break;
+				}
+				if (sycl_device.pool.blocks.empty())
+					return 0;
+				while (!sycl_device.pool.blocks.empty())
+					_ccv_nnc_sycl_pool_release(sycl_device, sycl_device.pool.blocks.begin());
+			}
+		}
+		sycl_device.allocated += capacity;
 	}
-	_ccv_nnc_sycl_add_memory(ptr, size, CCV_NNC_SYCL_MEMORY_DEVICE, device);
+	_ccv_nnc_sycl_add_memory(ptr, size, CCV_NNC_SYCL_MEMORY_DEVICE, device, capacity);
 	return ptr;
 }
 
 // Call this when the device doesn't use the memory any more.
-static void _ccv_nnc_sycl_free(ccv_nnc_sycl_device_t& device, void* const ptr, const size_t size)
+static void _ccv_nnc_sycl_free(ccv_nnc_sycl_device_t& device, void* const ptr, const size_t capacity)
 {
 	std::lock_guard<std::mutex> lock(device.alloc_mutex);
-	sycl::free(ptr, device.context);
-	device.allocated -= size;
+	device.allocated -= capacity;
+	if (!_ccv_nnc_sycl_pool_put(device, ptr, capacity))
+		_ccv_nnc_sycl_release(device, ptr, capacity);
 }
 
 // MARK - Managed Memory
@@ -687,8 +962,8 @@ static void _ccv_nnc_sycl_offload_free(ccv_nnc_sycl_device_t& device)
 		return;
 	_ccv_nnc_sycl_device_wait(device);
 	ccv_nnc_sycl_memory_t memory;
-	(void)_ccv_nnc_sycl_remove_memory(offload.data, CCV_NNC_SYCL_MEMORY_DEVICE, &memory);
-	_ccv_nnc_sycl_free(device, offload.data, offload.size);
+	if (_ccv_nnc_sycl_remove_memory(offload.data, CCV_NNC_SYCL_MEMORY_DEVICE, &memory))
+		_ccv_nnc_sycl_free(device, offload.data, memory.capacity);
 	offload.blocks.clear();
 	offload.offsets.clear();
 	offload.data = 0;
@@ -894,23 +1169,6 @@ static bool _ccv_nnc_sycl_offload_drain(const int device)
 
 // MARK - Allocate and Free
 
-struct ccv_nnc_sycl_no_memory_t : public std::runtime_error {
-	ccv_nnc_sycl_no_memory_t() : std::runtime_error("a tensor has no memory, its allocation failed") {}
-};
-
-// Since the last allocation that worked.
-static std::atomic<int> g_no_memory_count(0); // Commands that failed for the lack of memory.
-static std::atomic<int> g_out_of_memory_count(0); // Allocations that failed.
-
-// One tensor that doesn't fit can make thousands of allocations and commands fail after it. Print the first few of them, then the 10th, 100th ...
-static int _ccv_nnc_sycl_is_printed(const int count)
-{
-	int power = 10;
-	while (count > power && power < 1000000000)
-		power *= 10;
-	return count <= 3 || count == power;
-}
-
 void* cumalloc(int device_id, size_t size)
 {
 	cudevice(device_id);
@@ -921,22 +1179,16 @@ void* cumalloc(int device_id, size_t size)
 	size_t free_size;
 	void* ptr = _ccv_nnc_sycl_malloc(device, size, &free_size);
 	if (ptr)
-	{
-		if (g_no_memory_count.load(std::memory_order_relaxed))
-			g_no_memory_count = 0;
-		if (g_out_of_memory_count.load(std::memory_order_relaxed))
-			g_out_of_memory_count = 0;
 		return ptr;
-	}
 	_ccv_nnc_sycl_trigger_pressure(device);
 	ptr = _ccv_nnc_sycl_malloc(device, size, &free_size);
 	if (!ptr && _ccv_nnc_sycl_offload_drain(device))
 		ptr = _ccv_nnc_sycl_malloc(device, size, &free_size);
 	if (ptr)
 		return ptr;
-	const int count = ++g_out_of_memory_count;
-	if (_ccv_nnc_sycl_is_printed(count))
-		fprintf(stderr, "[ccv_nnc] out of memory on GPU %d: requested %.1f MiB, free %.1f MiB of which %.1f MiB are reserved (CCV_SYCL_RESERVED_MEMORY_MB, %d since the last allocation that succeeded)\n", _ccv_nnc_sycl_id_from_device(device), size / 1048576., free_size / 1048576., _ccv_nnc_sycl_reserved_memory() / 1048576., count);
+	char suffix[96];
+	if (_ccv_nnc_sycl_failures("out of memory").add(suffix, sizeof(suffix)))
+		fprintf(stderr, "[ccv_nnc] out of memory on GPU %d: requested %.1f MiB, free %.1f MiB of which %.1f MiB are reserved, see CCV_SYCL_RESERVED_MEMORY_MB%s\n", _ccv_nnc_sycl_id_from_device(device), size / 1048576., free_size / 1048576., _ccv_nnc_sycl_reserved_memory() / 1048576., suffix);
 	SYCL_ENFORCE_END
 	return 0;
 }
@@ -1085,7 +1337,7 @@ void cufree(int device_id, void* ptr)
 	_ccv_nnc_sycl_device_wait(device);
 	if (!is_managed)
 	{
-		_ccv_nnc_sycl_free(device, ptr, memory.size);
+		_ccv_nnc_sycl_free(device, ptr, memory.capacity);
 		if (memory.size >= CCV_NNC_SYCL_MANAGED_MIN_SIZE)
 			device.offload.limit = device.offload.refused = SIZE_MAX; // It may work now.
 		return;
@@ -2090,9 +2342,9 @@ int ccv_nnc_sycl_exception(const uint32_t cmd)
 	try {
 		throw;
 	} catch (const ccv_nnc_sycl_no_memory_t& e) {
-		const int count = ++g_no_memory_count;
-		if (_ccv_nnc_sycl_is_printed(count))
-			fprintf(stderr, "[ccv_nnc] %s: %s (%d since the last one that succeeded)\n", ccv_nnc_cmd_name(cmd), e.what(), count);
+		char suffix[96]; // For all commands together, one that fails makes the others fail.
+		if (_ccv_nnc_sycl_failures("no memory").add(suffix, sizeof(suffix)))
+			fprintf(stderr, "[ccv_nnc] %s: %s%s\n", ccv_nnc_cmd_name(cmd), e.what(), suffix);
 	} catch (const std::exception& e) {
 		(void)ccv_nnc_sycl_report(ccv_nnc_cmd_name(cmd), e);
 	} catch (...) {
@@ -2106,7 +2358,7 @@ void ccv_nnc_sycl_check_tensors(ccv_nnc_tensor_t* const* const tensors, const in
 	int i;
 	for (i = 0; i < tensor_size; i++)
 		if (tensors[i] && (!tensors[i]->data.u8 || cuisfailed(tensors[i]->data.u8)) && ccv_nnc_tensor_count(tensors[i]->info) > 0)
-			throw ccv_nnc_sycl_no_memory_t();
+			throw ccv_nnc_sycl_no_memory_t("a tensor has no memory, its allocation failed");
 }
 
 bool ccv_nnc_sycl_is_accessible(const ccv_nnc_stream_context_t* const stream_context, const void* const ptr)

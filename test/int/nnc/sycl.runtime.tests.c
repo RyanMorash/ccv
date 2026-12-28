@@ -9,17 +9,48 @@
 #include <nnc/_ccv_nnc_xpu_alloc.h>
 #include <nnc/gpu/ccv_nnc_compat.h>
 #include <3rdparty/dsfmt/dSFMT.h>
+#include <dirent.h>
 #include <limits.h>
 #include <pthread.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#define MB ((size_t)1 << 20)
+
+// One case starts this program a second time, to have somebody else on the GPU. That process takes all but so much of the memory, says
+// so, and keeps it until its standard input is closed.
+static void _fill_gpu(const int device, const int leave_mb)
+{
+	void* blocks[1024];
+	int i, count = 0;
+	while (count < 1024 && (blocks[count] = cumalloc(device, 128 * MB)))
+		++count;
+	for (i = 0; i < leave_mb / 128 && count > 0; i++)
+		cufree(device, blocks[--count]);
+	char c = 1;
+	if (write(STDOUT_FILENO, &c, 1) == 1)
+		while (read(STDIN_FILENO, &c, 1) > 0)
+			;
+	for (i = 0; i < count; i++)
+		cufree(device, blocks[i]);
+}
 
 TEST_SETUP()
 {
 	ccv_nnc_init();
+	int device, leave_mb;
+	const char* const fill = getenv("CCV_SYCL_TEST_FILL");
+	if (fill && sscanf(fill, "%d,%d", &device, &leave_mb) == 2)
+	{
+		_fill_gpu(device, leave_mb);
+		exit(0);
+	}
 }
 
-#define MB ((size_t)1 << 20)
 #define GPU(device_id) (CCV_TENSOR_GPU_MEMORY | ((device_id) << 8))
 
 static double _now(void)
@@ -221,6 +252,300 @@ TEST_CASE("a full GPU calls the memory pressure handlers, retries, and then fail
 		cufree(i, ptr);
 		for (j = 0; j < count; j++)
 			cufree(i, blocks[j]);
+	}
+}
+
+// What a process has on all GPUs, from the kernel. What is paged out to the system memory doesn't count. -1 if the kernel doesn't tell.
+static int64_t _vram(const pid_t pid)
+{
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "/proc/%d/fdinfo", (int)pid);
+	DIR* const dir = opendir(path);
+	if (!dir)
+		return -1;
+	int clients[256];
+	int i, count = 0;
+	int64_t sum = -1;
+	struct dirent* entry;
+	while ((entry = readdir(dir)))
+	{
+		snprintf(path, sizeof(path), "/proc/%d/fdinfo/%s", (int)pid, entry->d_name);
+		FILE* const file = fopen(path, "r");
+		if (!file)
+			continue;
+		char line[256], unit[8];
+		int client = -1;
+		long long size = -1, value;
+		while (fgets(line, sizeof(line), file))
+		{
+			(void)sscanf(line, "drm-client-id: %d", &client);
+			unit[0] = 0;
+			if (sscanf(line, "drm-total-vram0: %lld %7s", &value, unit) >= 1)
+				size = value << (strcmp(unit, "GiB") == 0 ? 30 : strcmp(unit, "MiB") == 0 ? 20 : strcmp(unit, "KiB") == 0 ? 10 : 0);
+		}
+		fclose(file);
+		for (i = 0; i < count; i++)
+			if (clients[i] == client) // Several files can be the same client.
+				break;
+		if (client < 0 || size < 0 || i < count || count == 256)
+			continue;
+		clients[count++] = client;
+		sum = ccv_max(sum, 0) + size;
+	}
+	closedir(dir);
+	return sum;
+}
+
+TEST_CASE("memory is free as soon as it is freed")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	void* blocks[256];
+	uint8_t* const h = (uint8_t*)ccmalloc(MB);
+	int i, j, k;
+	for (i = 0; i < device_count; i++)
+	{
+		// Gives back what earlier cases left on this GPU.
+		REQUIRE(!cumalloc(i, 1024 * 1024 * MB), "should not have a terabyte");
+		const int64_t before = _vram(getpid());
+		int most = 0;
+		while (most < 256 && (blocks[most] = cumalloc(i, 1024 * MB)))
+			++most;
+		REQUIRE(most > 1 && most < 256, "should run out of memory");
+		for (j = 0; j < most; j++)
+			cufree(i, blocks[j]);
+		// Of all sizes, both ccv and the driver would like to keep these.
+		static const int sizes[] = { 1, 2, 5, 8, 32, 60, 128, 200, 256, 300 };
+		for (k = 0; k < 10; k++)
+		{
+			for (j = 0; j < 12; j++)
+				REQUIRE((blocks[j] = cumalloc(i, sizes[k] * MB)), "should allocate %d MiB", sizes[k]);
+			for (j = 0; j < 12; j++)
+				cufree(i, blocks[j]);
+		}
+		const int64_t kept = _vram(getpid());
+		REQUIRE(kept - before <= (most + 1) * 1024 * (int64_t)MB / 8 + 256 * (int64_t)MB, "should only keep a part of the GPU, not %d MiB", (int)((kept - before) >> 20));
+		const double start = _now();
+		int count = 0;
+		while (count < most && (blocks[count] = cumalloc(i, 1024 * MB)))
+			++count;
+		const double elapsed = _now() - start;
+		REQUIRE_EQ(count, most, "should get the same memory again");
+		REQUIRE(elapsed < 5000, "should not wait for it, this took %g ms", elapsed);
+		const int64_t all = _vram(getpid());
+		REQUIRE(all < 0 || all >= most * 1024 * (int64_t)MB, "should be on the GPU, only %d MiB are", (int)(all >> 20));
+		for (j = 0; j < most; j++)
+		{
+			_fill(h, MB, i * 1000 + j);
+			cumemcpy(blocks[j], GPU(i), h, CCV_TENSOR_CPU_MEMORY, MB);
+			cumemcpy((uint8_t*)blocks[j] + 1023 * MB, GPU(i), h, CCV_TENSOR_CPU_MEMORY, MB);
+		}
+		for (j = 0; j < most; j++)
+		{
+			for (k = 0; k < 2; k++)
+			{
+				memset(h, 0, MB);
+				cumemcpy(h, CCV_TENSOR_CPU_MEMORY, (uint8_t*)blocks[j] + k * 1023 * MB, GPU(i), MB);
+				REQUIRE(_check(h, MB, i * 1000 + j), "block %d should have its own memory", j);
+			}
+			cufree(i, blocks[j]);
+		}
+	}
+	ccfree(h);
+}
+
+TEST_CASE("a freed block is used again after the kernels that use it, and an idle process keeps nothing")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	uint8_t* const h = (uint8_t*)ccmalloc(MB);
+	const size_t size = BUSY_COUNT * sizeof(float);
+	int i, j;
+	for (i = 0; i < device_count; i++)
+	{
+		void* const a = cumalloc(i, 80 * MB);
+		cufree(i, a);
+		void* const b = cumalloc(i, 80 * MB - 12345);
+		REQUIRE(b == a, "should be the same block");
+		REQUIRE(cuhasmemory((uint8_t*)b + 80 * MB - 12346) && !cuhasmemory((uint8_t*)b + 80 * MB - 12345), "should have the size that was asked for");
+		cufree(i, b);
+		REQUIRE(!cuhasmemory(b), "should be freed");
+		void* const c = cumalloc(i, 20 * MB);
+		REQUIRE(c && c != a, "should not waste a large block");
+		cufree(i, c);
+		ccv_nnc_stream_context_t* const stream = _stream_new(i);
+		const busy_t busy = _busy_new(i, 1);
+		for (j = 0; j < 5; j++)
+		{
+			void* const old = cumalloc(i, size);
+			REQUIRE(old, "should have memory");
+			_busy_run((busy_t){
+				.device = i,
+				.a = busy.a,
+				.b = old
+			}, stream, 20);
+			cufree(i, old); // The kernels still write to it.
+			void* const ptr = cumalloc(i, size);
+			REQUIRE(ptr == old, "should be the same block");
+			_fill(h, MB, j);
+			cumemcpy(ptr, GPU(i), h, CCV_TENSOR_CPU_MEMORY, MB);
+			cumemcpy((uint8_t*)ptr + size - MB, GPU(i), h, CCV_TENSOR_CPU_MEMORY, MB);
+			ccv_nnc_stream_context_wait(stream);
+			memset(h, 0, MB);
+			cumemcpy(h, CCV_TENSOR_CPU_MEMORY, ptr, GPU(i), MB);
+			REQUIRE(_check(h, MB, j), "nothing should write to it any more");
+			memset(h, 0, MB);
+			cumemcpy(h, CCV_TENSOR_CPU_MEMORY, (uint8_t*)ptr + size - MB, GPU(i), MB);
+			REQUIRE(_check(h, MB, j), "nothing should write to it any more");
+			cufree(i, ptr);
+		}
+		_busy_free(busy);
+		ccv_nnc_stream_context_free(stream);
+	}
+	ccfree(h);
+	const int64_t before = _vram(getpid());
+	if (before < 0)
+		return;
+	REQUIRE(before >= (int64_t)size, "should keep the last block for a while");
+	const double start = _now();
+	int64_t after;
+	do {
+		usleep(100000);
+		after = _vram(getpid());
+	} while (after > before - device_count * (int64_t)size && _now() - start < 20000);
+	REQUIRE(after <= before - device_count * (int64_t)size, "should give everything back in the end, still has %d of %d MiB", (int)(after >> 20), (int)(before >> 20));
+}
+
+extern char** environ;
+
+typedef struct {
+	pid_t pid;
+	int input;
+} other_t;
+
+// Returns after the other process has its memory.
+static other_t _other_new(const int device, const int leave_mb)
+{
+	other_t other = {};
+	int input[2], output[2];
+	if (pipe(input) != 0 || pipe(output) != 0)
+		return other;
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO);
+	posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+	int i, size = 0;
+	for (i = 0; i < 2; i++)
+	{
+		posix_spawn_file_actions_addclose(&actions, input[i]);
+		posix_spawn_file_actions_addclose(&actions, output[i]);
+	}
+	while (environ[size])
+		++size;
+	char** const env = (char**)ccmalloc(sizeof(char*) * (size + 3));
+	memcpy(env, environ, sizeof(char*) * size);
+	char fill[64];
+	snprintf(fill, sizeof(fill), "CCV_SYCL_TEST_FILL=%d,%d", device, leave_mb);
+	env[size] = fill;
+	env[size + 1] = "CCV_SYCL_POOL_MEMORY_MB=0"; // What it leaves should be there right away.
+	env[size + 2] = 0;
+	char* const argv[] = { "sycl.runtime.tests", 0 };
+	if (posix_spawn(&other.pid, "/proc/self/exe", &actions, 0, argv, env) != 0)
+		other.pid = 0;
+	posix_spawn_file_actions_destroy(&actions);
+	ccfree(env);
+	close(input[0]);
+	close(output[1]);
+	other.input = input[1];
+	char c;
+	const int is_ready = other.pid > 0 && read(output[0], &c, 1) == 1;
+	close(output[0]);
+	if (!is_ready)
+	{
+		close(other.input);
+		if (other.pid > 0)
+			waitpid(other.pid, 0, 0);
+		other.pid = 0;
+	}
+	return other;
+}
+
+// Returns whether it ended as it should.
+static int _other_free(const other_t other)
+{
+	int status = -1;
+	close(other.input);
+	waitpid(other.pid, &status, 0);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+TEST_CASE("a GPU that another process has filled")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	void* blocks[256];
+	int i, j, k;
+	for (i = 0; i < device_count; i++)
+	{
+		// The other process sees that this one keeps some memory for itself, 1 GiB, after this gave back what earlier cases left.
+		REQUIRE(!cumalloc(i, 1024 * 1024 * MB), "should not have a terabyte");
+		for (j = 0; j < 8; j++)
+			blocks[j] = cumalloc(i, 128 * MB);
+		for (j = 0; j < 8; j++)
+			cufree(i, blocks[j]);
+		const other_t other = _other_new(i, 4096);
+		REQUIRE(other.pid, "should start another process");
+		// No early return, the other process has to end.
+		void* const large = cumalloc(i, 8192 * MB);
+		const int fits = cuweightsfit(i, 4096 * MB);
+		int first = 0;
+		while (first < 256 && (blocks[first] = cumalloc(i, 512 * MB)))
+			++first;
+		for (j = 0; j < first; j++)
+			cufree(i, blocks[j]);
+		// The driver would like to keep these, and doesn't give them back on its own as long as this process only has a small part of the GPU.
+		static const int sizes[] = { 8, 32, 60, 128 };
+		for (k = 0; k < 4; k++)
+		{
+			for (j = 0; j < 12; j++)
+				blocks[j] = cumalloc(i, sizes[k] * MB);
+			for (j = 0; j < 12; j++)
+				cufree(i, blocks[j]);
+		}
+		int again = 0;
+		while (again < 256 && (blocks[again] = cumalloc(i, 512 * MB)))
+			++again;
+		for (j = 0; j < again; j++)
+			cufree(i, blocks[j]);
+		int count = 0;
+		while (count < 256 && (blocks[count] = cumalloc(i, 128 * MB)))
+			++count;
+		const int64_t ours = _vram(getpid());
+		const int64_t theirs = _vram(other.pid);
+		for (j = 0; j < count; j++)
+			cufree(i, blocks[j]);
+		if (large)
+			cufree(i, large);
+		const int is_ended = _other_free(other);
+		// The kernel may take a moment to clean up after a process.
+		void* after = 0;
+		for (j = 0; j < 100 && !after; j++)
+		{
+			after = cumalloc(i, 8192 * MB);
+			if (!after)
+				usleep(20000);
+		}
+		cufree(i, after);
+		REQUIRE(is_ended, "the other process should end without an error");
+		REQUIRE(!large, "should not take what the other process has");
+		REQUIRE(!fits, "should keep the weights in system memory");
+		REQUIRE_EQ(again, first, "should get the same memory again");
+		REQUIRE(first >= 8, "should get what the other process left, not only %d MiB", first * 512);
+		REQUIRE(count * 128 >= first * 512, "should get as much in smaller blocks, not only %d MiB", count * 128);
+		REQUIRE(count * 128 <= 4096 + 1024 + 512, "should not get more than there is, %d MiB", count * 128);
+		REQUIRE(ours < 0 || ours >= count * 128 * (int64_t)MB, "should be on the GPU, only %d of %d MiB are", (int)(ours >> 20), count * 128);
+		REQUIRE(theirs < 0 || theirs >= 8192 * (int64_t)MB, "should not push out the other process, it has %d MiB", (int)(theirs >> 20));
+		REQUIRE(after, "should have the memory after the other process is gone");
 	}
 }
 

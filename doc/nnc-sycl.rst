@@ -46,6 +46,18 @@ Tests
 
 ``sycl.runtime.tests`` fills the memory of the GPU, run it when nothing else uses it. A kernel that reads or writes out of bounds resets the GPU for every process.
 
+Memory
+------
+
+An allocation is refused rather than paged to system memory, that is around 70 times slower. What decides is how much memory the driver says is free, which includes what other processes use, plus what ccv keeps for itself:
+
+* Allocating and freeing a block takes the driver 0.1 to 0.3 ms, and one image makes thousands of these. ``cufree`` waits until no kernel uses the block any more, then puts it into a pool, and ``cumalloc`` takes it from there for about the same size. The pool counts as free memory everywhere, goes back to the driver before an allocation is refused, has at most an eighth of the GPU, and takes nothing while less than an eighth of the GPU is free. A block that nobody took for 10 seconds goes back as well. For other processes the pool is memory in use.
+* The driver has a cache of its own, but only if the process sees a single GPU. It keeps up to 8% of the memory for 10 seconds after it was freed, says that it is in use, and has no call to get it back. ccv turns it off when the program starts, with ``NEOReadDebugKeys=1`` and ``ExperimentalEnableDeviceAllocationCache=0``, unless these variables are set already. If the driver keeps memory nevertheless, an allocation that needs it waits for it.
+
+``ZE_AFFINITY_MASK`` chooses the GPUs that a process can see: with ``0``, there is only the first one, and with ``1`` only the second one, which then is GPU 0. A process that can see a GPU has a few MiB on it, also if it doesn't use it. Other than that, the mask changes neither speed nor memory: requests take the same time within 1%, and need the same memory within 1%. This was different before there was the pool: with one visible GPU, the cache of the driver made requests 2 to 10% faster, and they needed 0.5 to 1.5 GiB more.
+
+What fails for lack of memory makes a lot of other commands fail. Only the first 3 of these lines are printed, then the 10th, the 100th and so on, until nothing has failed for 10 seconds.
+
 Environment
 -----------
 
@@ -55,9 +67,14 @@ Variable                               Default    What it does
 ``CCV_SYCL_RESERVED_MEMORY_MB``        256        GPU memory that is never allocated
 ``CCV_SYCL_ACTIVATION_MEMORY_MB``      3072       GPU memory that weights leave free, the others go to system memory
 ``CCV_SYCL_OFFLOAD_MEMORY_MB``         1024       GPU memory for copies of the weights in system memory
+``CCV_SYCL_POOL_MEMORY_MB``            unset      GPU memory that is kept after it was freed, for the next allocations. Unset:
+                                                  an eighth of the GPU, 0: none
 ``CCV_SYCL_GEMM_INT8_ACTIVATIONS``     unset      Large multiplications with 8-bit weights use 8-bit activations. Unset: not
                                                   if there are fewer output than input channels, 0: never, 1: always
 ``CCV_SYCL_ABORT_ON_FAILURE``          0          1 aborts at the first command that fails
 ``CCV_SYCL_EXIT_ON_DEVICE_LOST``       1          0 keeps the process running with errors when a GPU is lost, otherwise it
                                                   exits with status 75
+``ZE_AFFINITY_MASK``                   unset      Of the driver: the GPUs this process can see, for example ``0`` or ``1``.
+                                                  Unset: all of them
 =====================================  =========  =======================================================================
+

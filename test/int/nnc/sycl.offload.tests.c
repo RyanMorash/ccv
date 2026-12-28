@@ -545,29 +545,39 @@ TEST_CASE("commands without memory are not all reported")
 	REQUIRE(fd >= 0, "should be able to create a file");
 	unlink(path);
 	const ccv_nnc_tensor_param_t huge = _gpu(0, CPU_TENSOR_NHWC(32F, 1 << 22, 1 << 22));
-	ccv_nnc_tensor_t* const x = ccv_nnc_tensor_new(0, _gpu(0, CPU_TENSOR_NHWC(32F, 16)), 0); // Starts to count from 0.
 	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, huge, 0);
 	fflush(stderr);
 	const int saved = dup(2);
 	dup2(fd, 2);
 	int i, failed = 0;
 	for (i = 0; i < 500; i++)
+	{
 		failed += ccv_nnc_cmd_exec(CMD_ADD_FORWARD(1, 1), ccv_nnc_no_hint, 0, TENSOR_LIST(a, a), TENSOR_LIST(a), 0) != CCV_NNC_EXEC_SUCCESS;
+		// Small tensors still fit, that is no reason to start again.
+		void* const small = cumalloc(0, 4096);
+		void* const large = cumalloc(0, (size_t)1 << 46);
+		failed += small && !large;
+		cufree(0, small);
+	}
 	fflush(stderr);
 	dup2(saved, 2);
 	close(saved);
 	char text[8192] = {};
 	const ssize_t length = pread(fd, text, sizeof(text) - 1, 0);
 	close(fd);
-	REQUIRE_EQ(failed, 500, "all should fail");
+	REQUIRE_EQ(failed, 1000, "all should fail");
 	REQUIRE(length > 0 && length < sizeof(text) - 1, "should not print much");
-	int lines = 0;
-	const char* line = text;
-	for (; (line = strstr(line, "its allocation failed")); line++)
-		++lines;
-	REQUIRE_EQ(lines, 5, "should print the first 3, the 10th and the 100th: %s", text);
+	const char* const messages[] = { "its allocation failed", "out of memory on GPU" };
+	for (i = 0; i < 2; i++)
+	{
+		int lines = 0;
+		const char* line = text;
+		for (; (line = strstr(line, messages[i])); line++)
+			++lines;
+		REQUIRE(lines > 0 && lines <= 5, "should print at most the first 3, the 10th and the 100th: %s", text); // The cases before this one count, too.
+		REQUIRE(strstr(text, "(100 times)"), "should print how many there are: %s", text);
+	}
 	ccv_nnc_tensor_free(a);
-	ccv_nnc_tensor_free(x);
 }
 
 static int _is_all_nan(const ccv_nnc_tensor_t* const tensor)
