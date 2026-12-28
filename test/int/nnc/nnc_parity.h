@@ -53,6 +53,7 @@ enum {
 
 enum {
 	PARITY_8I_ROWWISE = -1,
+	PARITY_8I_ROWWISE_X = 0x1000, // OR the format, see CCV_NNC_QX_8I_ROWWISE_Q4_K.
 };
 
 typedef struct {
@@ -61,7 +62,7 @@ typedef struct {
 	float std; // The standard deviation of the normal distribution, 0 means 1.
 	const int* values; // For CCV_32S, these in place of random ones.
 	int oihw; // The info is a kernel in OIHW, while the activations are NHWC. The CPU reference gets OHWI.
-	int qx; // 4 to 8 for palettized, PARITY_8I_ROWWISE for row-wise int8. The CPU reference gets the decoded values.
+	int qx; // 4 to 8 for palettized, PARITY_8I_ROWWISE for row-wise int8, PARITY_8I_ROWWISE_X | format for the packed ones. The CPU reference gets the decoded values.
 } parity_in_t;
 
 typedef struct parity_op_s parity_op_t;
@@ -338,6 +339,8 @@ static inline ccv_nnc_tensor_param_t parity_input_params(const parity_in_t* cons
 		params.datatype = datatype;
 	if (in->qx == PARITY_8I_ROWWISE)
 		return ccv_nnc_tensor_8i_rowwise(params);
+	if (in->qx & PARITY_8I_ROWWISE_X)
+		return ccv_nnc_tensor_8i_rowwise_x(params, in->qx & ~PARITY_8I_ROWWISE_X);
 	if (in->qx)
 		return ccv_nnc_tensor_palettize(params, in->qx, 1280);
 	return params;
@@ -377,6 +380,9 @@ static inline void parity_input(const parity_in_t* const in, const int datatype,
 		{
 			output_size = ccv_nnc_quantize_8i_rowwise(typed, datatype, CCV_TENSOR_CPU_MEMORY, count, row_length, 0, 0, t.host->data.u8, size);
 			ccv_nnc_dequantize_8i_rowwise(t.host->data.u8, datatype, CCV_TENSOR_CPU_MEMORY, size, row_length, typed, count);
+		} else if (in->qx & PARITY_8I_ROWWISE_X) {
+			output_size = ccv_nnc_quantize_8i_rowwise_x(typed, datatype, CCV_TENSOR_CPU_MEMORY, count, row_length, t.host->info.reserved, 0, 0, 0, 0, t.host->data.u8, size);
+			ccv_nnc_dequantize_8i_rowwise_x(t.host->data.u8, datatype, CCV_TENSOR_CPU_MEMORY, size, row_length, t.host->info.reserved, typed, count);
 		} else {
 			output_size = ccv_nnc_palettize(typed, datatype, CCV_TENSOR_CPU_MEMORY, count, in->qx, t.host->info.reserved, t.host->data.u8, size);
 			ccv_nnc_depalettize(t.host->data.u8, datatype, CCV_TENSOR_CPU_MEMORY, size, in->qx, t.host->info.reserved, typed, count);

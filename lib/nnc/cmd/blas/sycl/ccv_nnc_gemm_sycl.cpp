@@ -260,6 +260,7 @@ int ccv_nnc_sycl_gemm_t::tensor(const ccv_nnc_tensor_view_t* const tensor, ccv_n
 	operand->offset = 0;
 	operand->data = tensor->data.u8;
 	operand->datatype = tensor->info.datatype;
+	operand->is_rotated = false;
 	if (CCV_GET_DATA_TYPE(tensor->info.datatype) != CCV_QX)
 		return tensor->info.datatype == CCV_32F || tensor->info.datatype == CCV_16F || tensor->info.datatype == CCV_16BF;
 	if (!CCV_IS_TENSOR_CONTIGUOUS(tensor) || (CCV_IS_TENSOR_VIEW(tensor) && tensor->off != 0)) // Where the codes are depends on the shape.
@@ -279,10 +280,11 @@ int ccv_nnc_sycl_gemm_t::tensor(const ccv_nnc_tensor_view_t* const tensor, ccv_n
 		scale->datatype = datatype;
 		return 1;
 	}
-	const int format = tensor->info.reserved;
+	const int format = tensor->info.reserved & ~CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
 	if (scale && subtype == CCV_NNC_QX_8I_ROWWISE_X && (format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_Q3_K || format == CCV_NNC_QX_8I_ROWWISE_Q4_K || format == CCV_NNC_QX_8I_ROWWISE_Q5_K || format == CCV_NNC_QX_8I_ROWWISE_Q6_K))
 	{
 		operand->datatype = CCV_NNC_SYCL_GEMM_8I;
+		operand->is_rotated = !!(tensor->info.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256);
 		decode(tensor, true, ((count + 127) & ~(size_t)127) + row_count * CCV_GET_DATA_TYPE_SIZE(datatype), operand);
 		scale->data = operand->data;
 		scale->offset = operand->offset + ((count + 127) & ~(size_t)127);
@@ -294,8 +296,8 @@ int ccv_nnc_sycl_gemm_t::tensor(const ccv_nnc_tensor_view_t* const tensor, ccv_n
 	return 1;
 }
 
-// Replaces the operand by a dense copy in the workspace. For the output, it is copied back at the end.
-int ccv_nnc_sycl_gemm_t::dense(const ccv_nnc_sycl_gemm_param_t& params, const int datatype, const bool is_output, ccv_nnc_sycl_gemm_operand_t* const operand)
+// Replaces the operand by a dense copy in the workspace. For the output, it is copied back at the end. is_rotated is for a: the copy is a R.
+int ccv_nnc_sycl_gemm_t::dense(const ccv_nnc_sycl_gemm_param_t& params, const int datatype, const bool is_output, ccv_nnc_sycl_gemm_operand_t* const operand, const bool is_rotated)
 {
 	copy_t copy = {};
 	copy.from = *operand;
@@ -331,6 +333,14 @@ int ccv_nnc_sycl_gemm_t::dense(const ccv_nnc_sycl_gemm_param_t& params, const in
 		std::swap(copy.from, copy.to);
 		for (i = 0; i < nd; i++)
 			std::swap(stride[0][i], stride[1][i]);
+	}
+	if (is_rotated)
+	{
+		// k is the last one.
+		copy.rotate_stride = stride[0][nd - 1];
+		dim[nd - 1] /= CCV_NNC_SYCL_HADAMARD_SIZE;
+		stride[0][nd - 1] *= CCV_NNC_SYCL_HADAMARD_SIZE;
+		stride[1][nd - 1] *= CCV_NNC_SYCL_HADAMARD_SIZE;
 	}
 	if (!ccv_nnc_sycl_views_from_stride<2>(nd, dim, stride, &copy.views))
 		return 0;
@@ -403,7 +413,10 @@ int ccv_nnc_sycl_gemm_t::split(const ccv_nnc_sycl_gemm_param_t& params, const in
 // large matrices of diffusion transformers, but the error is what 8 bits for each row give. Not worth it for anything smaller, and
 // neither for the projections to fewer channels: 14 images of FLUX.2 klein 4B with 4 steps are 29.4 dB from the ones of the 16-bit
 // model with all of them, 31.4 dB without these, and 33.6 dB with none. The steps take 1.74 s, 1.84 s and 2.18 s.
-static bool _ccv_nnc_sycl_gemm_is_8i_faster(const ccv_nnc_sycl_gemm_param_t& params, const uint8_t* const a)
+// With the rotation of CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, a few large channels don't take the bits of all others (the error is a sixth
+// for such activations), and there is no reason to leave these projections out: 10 images of Krea 2 Turbo with 4 bits are 29.6 dB from the
+// ones with 16-bit activations with them, 29.4 dB without, while the model with 8 bits is 20 dB away. The steps take 1.15 s and 1.30 s.
+static bool _ccv_nnc_sycl_gemm_is_8i_faster(const ccv_nnc_sycl_gemm_param_t& params)
 {
 	static const int setting = [] {
 		const char* const value = getenv("CCV_SYCL_GEMM_INT8_ACTIVATIONS"); // 0 for none of them, 1 for all that are large enough.
@@ -412,13 +425,20 @@ static bool _ccv_nnc_sycl_gemm_is_8i_faster(const ccv_nnc_sycl_gemm_param_t& par
 	if (setting == 0)
 		return false;
 	const int m = params.nd - 3, k = params.nd - 2, n = params.nd - 1;
-	if (setting < 0 && params.dim[n] < params.dim[k])
+	if (setting < 0 && params.dim[n] < params.dim[k] && !params.w.is_rotated)
 		return false;
 	if (params.nd != 3 || params.w.datatype != CCV_NNC_SYCL_GEMM_8I || (params.a.datatype != CCV_16F && params.a.datatype != CCV_16BF))
 		return false;
 	if (params.dim[m] < 1024 || params.dim[k] < 1536 || params.dim[n] < 1536 || params.dim[k] > 65536) // More could overflow int32.
 		return false;
-	return params.a.stride[k] == 1 && params.dim[k] % 16 == 0 && params.a.stride[m] % 8 == 0 && ((uintptr_t)a & 15) == 0;
+	return params.dim[k] % 16 == 0;
+}
+
+// The kernels that quantize a load 8 values at a time. The workspace is aligned, no need to know where it is.
+static bool _ccv_nnc_sycl_gemm_can_quantize(const ccv_nnc_sycl_gemm_param_t& params)
+{
+	const int m = params.nd - 3, k = params.nd - 2;
+	return params.a.stride[k] == 1 && params.a.stride[m] % 8 == 0 && (((uintptr_t)params.a.data + params.a.offset) & 15) == 0;
 }
 
 int ccv_nnc_sycl_gemm_t::add(const ccv_nnc_sycl_gemm_param_t& params)
@@ -432,9 +452,18 @@ int ccv_nnc_sycl_gemm_t::add(const ccv_nnc_sycl_gemm_param_t& params)
 	// a and w have to have the same data type, FP32 is the only one that holds the values of the other two.
 	const bool is_8i = w.datatype == CCV_NNC_SYCL_GEMM_8I;
 	const int datatype = is_8i || a.datatype == w.datatype ? a.datatype : CCV_32F;
-	// With int8 weights, there is only a kernel if the rows of a are contiguous.
-	if ((a.datatype != datatype || !_ccv_nnc_sycl_gemm_is_matrix(a, m, k) || !_ccv_nnc_sycl_gemm_is_aligned(a) || (is_8i && a.stride[k] > 1)) && !dense(normalized, datatype, false, &a))
-		return 0;
+	if (w.is_rotated)
+	{
+		if (!is_8i || normalized.dim[k] % CCV_NNC_SYCL_HADAMARD_SIZE != 0)
+			return 0;
+		// Quantizing the activations rotates them on the way, in FP32. If they are not quantized, the copy is rotated instead. It has the
+		// data type of a, thus, in FP16 a block of 256 values with a norm above 65504 can overflow.
+		const bool is_8i_faster = _ccv_nnc_sycl_gemm_is_8i_faster(normalized);
+		if ((!is_8i_faster || !_ccv_nnc_sycl_gemm_can_quantize(normalized)) && !dense(normalized, datatype, false, &a, !is_8i_faster))
+			return 0;
+		w.is_rotated = is_8i_faster;
+	} else if ((a.datatype != datatype || !_ccv_nnc_sycl_gemm_is_matrix(a, m, k) || !_ccv_nnc_sycl_gemm_is_aligned(a) || (is_8i && a.stride[k] > 1)) && !dense(normalized, datatype, false, &a))
+		return 0; // With int8 weights, there is only a kernel if the rows of a are contiguous.
 	const int w_datatype = is_8i ? w.datatype : datatype;
 	if ((w.datatype != w_datatype || !_ccv_nnc_sycl_gemm_is_matrix(w, k, n) || !_ccv_nnc_sycl_gemm_is_aligned(w)) && !dense(normalized, w_datatype, false, &w))
 		return 0;
@@ -443,7 +472,7 @@ int ccv_nnc_sycl_gemm_t::add(const ccv_nnc_sycl_gemm_param_t& params)
 		return 0;
 	if (b.stride[n] > 1 && !dense(normalized, b.datatype, true, &b))
 		return 0;
-	if (_ccv_nnc_sycl_gemm_is_8i_faster(normalized, a.data + a.offset)) // The workspace is aligned, no need to know where it is.
+	if (_ccv_nnc_sycl_gemm_is_8i_faster(normalized) && _ccv_nnc_sycl_gemm_can_quantize(normalized))
 	{
 		normalized.a_dense = a;
 		a.data = 0;
@@ -497,12 +526,75 @@ static void _ccv_nnc_sycl_gemm_quantize(sycl::queue& queue, const int64_t m, con
 	});
 }
 
+template<typename T>
+class _ccv_nnc_sycl_gemm_quantize_rotated_kernel;
+
+// The same for a R, see ccv_nnc_sycl_hadamard_256. To rotate each block twice takes less time than to keep it in memory in between.
+template<typename T>
+static void _ccv_nnc_sycl_gemm_quantize_rotated(sycl::queue& queue, const int64_t m, const int64_t k, const int64_t stride, const T* const a, int8_t* const codes, float* const scale)
+{
+	constexpr int SUB_GROUP_SIZE = CCV_NNC_SYCL_HADAMARD_SUB_GROUP_SIZE;
+	constexpr int LOCAL_SIZE = 128;
+	const int block_count = (int)(k / CCV_NNC_SYCL_HADAMARD_SIZE);
+	queue.parallel_for<_ccv_nnc_sycl_gemm_quantize_rotated_kernel<T>>(sycl::nd_range<2>(sycl::range<2>(m, LOCAL_SIZE), sycl::range<2>(1, LOCAL_SIZE)), [=](const sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(SUB_GROUP_SIZE)]] {
+		const int64_t i = item.get_global_id(0);
+		const sycl::sub_group sub_group = item.get_sub_group();
+		const int first = (int)sub_group.get_group_linear_id();
+		const int step = (int)sub_group.get_group_linear_range();
+		const int id = (int)sub_group.get_local_linear_id();
+		const sycl::vec<uint16_t, 8>* const row = (const sycl::vec<uint16_t, 8>*)(a + i * stride);
+		sycl::vec<int8_t, 16>* const code = (sycl::vec<int8_t, 16>*)(codes + i * k);
+		float v[16];
+		const auto load = [&](const int block) {
+			for (int x = 0; x < 2; x++)
+			{
+				const sycl::vec<uint16_t, 8> bits = row[(block * SUB_GROUP_SIZE + id) * 2 + x];
+				sycl::vec<float, 8> values;
+				if constexpr (std::is_same<T, sycl::half>::value)
+					values = bits.template as<sycl::vec<sycl::half, 8>>().template convert<float>();
+				else
+					values = (bits.template convert<uint32_t>() << 16u).template as<sycl::vec<float, 8>>();
+				for (int y = 0; y < 8; y++)
+					v[x * 8 + y] = values[y];
+			}
+			ccv_nnc_sycl_hadamard_256(sub_group, v);
+		};
+		float max_value = 0, nan = 0;
+		for (int j = first; j < block_count; j += step)
+		{
+			load(j);
+			for (int x = 0; x < 16; x++)
+				max_value = sycl::fmax(max_value, sycl::fabs(v[x])), nan += v[x] * 0.f;
+		}
+		max_value = sycl::reduce_over_group(item.get_group(), max_value, sycl::maximum<float>());
+		nan = sycl::reduce_over_group(item.get_group(), nan, sycl::plus<float>());
+		if (item.get_local_linear_id() == 0)
+			scale[i] = (max_value > 0 ? max_value * 0.0625f / 127.f : 1.f / 127.f) + nan;
+		const float inv_scale = max_value > 0 ? 127.f / max_value : 127.f;
+		for (int j = first; j < block_count; j += step)
+		{
+			if (block_count > step) // Otherwise, it is still there.
+				load(j);
+			sycl::vec<int8_t, 16> values;
+			for (int x = 0; x < 16; x++)
+				values[x] = (int8_t)sycl::clamp(sycl::rint(v[x] * inv_scale), -127.f, 127.f);
+			code[j * SUB_GROUP_SIZE + id] = values;
+		}
+	});
+}
+
 void ccv_nnc_sycl_gemm_t::quantize(sycl::queue& queue, const multiplication_t& multiplication) const
 {
 	const ccv_nnc_sycl_gemm_operand_t& a = multiplication.a_dense;
 	int8_t* const codes = (int8_t*)at(multiplication.a);
 	float* const scale = (float*)at(multiplication.a_scale);
-	if (a.datatype == CCV_16F)
+	if (multiplication.w.is_rotated)
+	{
+		if (a.datatype == CCV_16F)
+			_ccv_nnc_sycl_gemm_quantize_rotated(queue, multiplication.m, multiplication.k, a.stride[0], (const sycl::half*)at(a), codes, scale);
+		else
+			_ccv_nnc_sycl_gemm_quantize_rotated(queue, multiplication.m, multiplication.k, a.stride[0], (const ccv_nnc_sycl_bfloat16*)at(a), codes, scale);
+	} else if (a.datatype == CCV_16F)
 		_ccv_nnc_sycl_gemm_quantize(queue, multiplication.m, multiplication.k, a.stride[0], (const sycl::half*)at(a), codes, scale);
 	else
 		_ccv_nnc_sycl_gemm_quantize(queue, multiplication.m, multiplication.k, a.stride[0], (const ccv_nnc_sycl_bfloat16*)at(a), codes, scale);
@@ -518,7 +610,9 @@ void ccv_nnc_sycl_gemm_t::copy(sycl::queue& queue, const copy_t& copy) const
 {
 	const uint8_t* const from = at(copy.from);
 	uint8_t* const to = at(copy.to);
-	if (copy.from.datatype == copy.to.datatype)
+	if (copy.rotate_stride)
+		ccv_nnc_sycl_hadamard_256_launch(queue, copy.views, copy.to.datatype, from, copy.rotate_stride, to);
+	else if (copy.from.datatype == copy.to.datatype)
 		ccv_nnc_sycl_move(queue, copy.views, from, to, CCV_GET_DATA_TYPE_SIZE(copy.to.datatype));
 	else if (copy.from.datatype == CCV_16F)
 		_ccv_nnc_sycl_gemm_convert<sycl::half, float>(queue, copy.views, from, to);

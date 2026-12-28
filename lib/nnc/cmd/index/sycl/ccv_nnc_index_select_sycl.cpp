@@ -237,7 +237,7 @@ static int _ccv_nnc_sycl_index_select_qx(const ccv_nnc_tensor_view_t* const a, c
 	if (subtype != CCV_NNC_QX_8I_ROWWISE_X)
 		return CCV_NNC_EXEC_INVALID;
 	const int format = a->info.reserved;
-	switch (format) // The ones that ccv_nnc_sycl_decode_qx has.
+	switch (format & ~CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) // The ones that ccv_nnc_sycl_decode_qx has.
 	{
 		case CCV_NNC_QX_8I_ROWWISE_Q6_K:
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
@@ -245,8 +245,8 @@ static int _ccv_nnc_sycl_index_select_qx(const ccv_nnc_tensor_view_t* const a, c
 		case CCV_NNC_QX_8I_ROWWISE_Q3_K:
 		case CCV_NNC_QX_8I_ROWWISE_Q2_K:
 			break;
-		default:
-			return CCV_NNC_EXEC_INVALID;
+		default: // Here, and not when it decodes: by then, there are commands on the stream already.
+			throw std::invalid_argument("the packed row-wise int8 format " + std::to_string(format) + " is not supported, only Q2_K to Q6_K are, with or without Hadamard");
 	}
 	ccv_nnc_tensor_param_t packed_params = a->info;
 	packed_params.dim[0] = params.rows;

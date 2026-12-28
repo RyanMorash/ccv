@@ -18,6 +18,7 @@ struct ccv_nnc_sycl_gemm_operand_t {
 	const uint8_t* data; // 0 if it is in the workspace.
 	size_t offset; // From data, or from the beginning of the workspace, in bytes.
 	int64_t stride[CCV_NNC_SYCL_GEMM_MAX_DIM];
+	bool is_rotated; // Only for w: these are the codes of W R, see ccv_nnc_sycl_hadamard_256. a has to be rotated for this multiplication.
 };
 
 struct ccv_nnc_sycl_gemm_param_t {
@@ -57,6 +58,7 @@ private:
 		ccv_nnc_sycl_views_t<2> views;
 		ccv_nnc_sycl_gemm_operand_t from;
 		ccv_nnc_sycl_gemm_operand_t to;
+		int64_t rotate_stride; // 0 for a copy as it is, otherwise, where the next value along k is, and the views are over blocks of these.
 	};
 	struct multiplication_t {
 		std::shared_ptr<const ccv_nnc_sycl_gemm_primitive_t> primitive;
@@ -64,7 +66,7 @@ private:
 		int64_t m, k;
 	};
 	void decode(const ccv_nnc_tensor_view_t* const tensor, const bool is_8i, const size_t size, ccv_nnc_sycl_gemm_operand_t* const operand);
-	CCV_WARN_UNUSED(int) dense(const ccv_nnc_sycl_gemm_param_t& params, const int datatype, const bool is_output, ccv_nnc_sycl_gemm_operand_t* const operand);
+	CCV_WARN_UNUSED(int) dense(const ccv_nnc_sycl_gemm_param_t& params, const int datatype, const bool is_output, ccv_nnc_sycl_gemm_operand_t* const operand, const bool is_rotated = false);
 	CCV_WARN_UNUSED(int) split(const ccv_nnc_sycl_gemm_param_t& params, const int i);
 	uint8_t* at(const ccv_nnc_sycl_gemm_operand_t& operand) const { return operand.data ? (uint8_t*)operand.data + operand.offset : workspace.at<uint8_t>(operand.offset); }
 	void copy(sycl::queue& queue, const copy_t& copy) const;

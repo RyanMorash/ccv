@@ -188,13 +188,42 @@ template<> struct _ccv_nnc_sycl_8i_rowwise_x_group_t<CCV_NNC_QX_8I_ROWWISE_Q2_K>
 	template<typename Bits> static int offset(const Bits& get) { return -(int)get(38, 4) * 8; }
 };
 
+// The int8 value of each code of group k.
+template<int FORMAT>
+static inline void _ccv_nnc_sycl_8i_rowwise_x_group(const uint32_t* const input, const size_t k, int* const values)
+{
+	using group_t = _ccv_nnc_sycl_8i_rowwise_x_group_t<FORMAT>;
+	constexpr int WORDS = (group_t::bits + 31) / 32; // When the first bit is bit 0.
+	const size_t first_bit = k * group_t::bits;
+	const uint32_t* const data = input + (first_bit >> 5);
+	const int shift = (int)(first_bit & 31);
+	uint32_t words[WORDS];
+	uint32_t word = data[0];
+	for (int x = 0; x < WORDS; x++)
+	{
+		// The last group may end where the memory ends.
+		const uint32_t next = (x + 1) * 32 < shift + group_t::bits ? data[x + 1] : 0;
+		words[x] = (uint32_t)((((uint64_t)next << 32) | word) >> shift);
+		word = next;
+	}
+	const auto get = [&](const int bit, const int bits) {
+		uint32_t v = words[bit >> 5] >> (bit & 31);
+		if ((bit & 31) + bits > 32)
+			v |= words[(bit >> 5) + 1] << (32 - (bit & 31));
+		return v & ((1u << bits) - 1);
+	};
+	const int scale = group_t::scale(get);
+	const int offset = group_t::offset(get);
+	for (int x = 0; x < group_t::size; x++)
+		values[x] = group_t::code(get, x) * scale + offset;
+}
+
 // Without scales, the output is the int8 value of each code.
 template<int FORMAT, typename T>
 static void _ccv_nnc_sycl_dequantize_8i_rowwise_x(sycl::queue& queue, const uint32_t* const input, const size_t row_length, const T* const scales, T* const output, const size_t output_length)
 {
 	using group_t = _ccv_nnc_sycl_8i_rowwise_x_group_t<FORMAT>;
 	using type = ccv_nnc_sycl_compute_t<T>;
-	constexpr int WORDS = (group_t::bits + 31) / 32; // When the first bit is bit 0.
 	const uint32_t groups_per_row = (uint32_t)((row_length + group_t::size - 1) / group_t::size);
 	const size_t count = output_length / row_length * groups_per_row;
 	using vector = sycl::vec<typename ccv_nnc_sycl_bits_t<sizeof(T)>::type, 8>;
@@ -205,35 +234,17 @@ static void _ccv_nnc_sycl_dequantize_8i_rowwise_x(sycl::queue& queue, const uint
 			return;
 		const uint32_t i = (uint32_t)k / groups_per_row;
 		const size_t j = ((uint32_t)k - i * groups_per_row) * (size_t)group_t::size;
-		const size_t first_bit = k * group_t::bits;
-		const uint32_t* const data = input + (first_bit >> 5);
-		const int shift = (int)(first_bit & 31);
-		uint32_t words[WORDS];
-		uint32_t word = data[0];
-		for (int x = 0; x < WORDS; x++)
-		{
-			// The last group may end where the memory ends.
-			const uint32_t next = (x + 1) * 32 < shift + group_t::bits ? data[x + 1] : 0;
-			words[x] = (uint32_t)((((uint64_t)next << 32) | word) >> shift);
-			word = next;
-		}
-		const auto get = [&](const int bit, const int bits) {
-			uint32_t v = words[bit >> 5] >> (bit & 31);
-			if ((bit & 31) + bits > 32)
-				v |= words[(bit >> 5) + 1] << (32 - (bit & 31));
-			return v & ((1u << bits) - 1);
-		};
-		const int scale = group_t::scale(get);
-		const int offset = group_t::offset(get);
+		int codes[group_t::size];
+		_ccv_nnc_sycl_8i_rowwise_x_group<FORMAT>(input, k, codes);
 		T values[group_t::size];
 		if constexpr (std::is_same_v<T, int8_t>)
 		{
 			for (int x = 0; x < group_t::size; x++)
-				values[x] = (int8_t)(group_t::code(get, x) * scale + offset);
+				values[x] = (int8_t)codes[x];
 		} else {
 			const type row_scale = (type)scales[i];
 			for (int x = 0; x < group_t::size; x++)
-				values[x] = (T)((type)(group_t::code(get, x) * scale + offset) * row_scale);
+				values[x] = (T)((type)codes[x] * row_scale);
 		}
 		T* const row = output + i * row_length + j;
 		if (j + group_t::size <= row_length && is_aligned)
@@ -253,9 +264,127 @@ static void _ccv_nnc_sycl_dequantize_8i_rowwise_x(sycl::queue& queue, const uint
 	});
 }
 
+// 16 consecutive values for each work-item of a sub-group, see ccv_nnc_sycl_hadamard_256.
+template<typename T>
+static inline void _ccv_nnc_sycl_hadamard_256_store(T* const output, const T* const values, const bool is_aligned)
+{
+	using vector = sycl::vec<typename ccv_nnc_sycl_bits_t<sizeof(T)>::type, 8>;
+	if (is_aligned)
+		for (int x = 0; x < 16; x += 8)
+		{
+			vector v;
+			for (int y = 0; y < 8; y++)
+				v[y] = sycl::bit_cast<typename vector::element_type>(values[x + y]);
+			*(vector*)(output + x) = v;
+		}
+	else
+		for (int x = 0; x < 16; x++)
+			output[x] = values[x];
+}
+
+static inline sycl::nd_range<1> _ccv_nnc_sycl_hadamard_256_nd_range(const size_t block_count)
+{
+	return ccv_nnc_sycl_nd_range(block_count * CCV_NNC_SYCL_HADAMARD_SUB_GROUP_SIZE);
+}
+
+static inline size_t _ccv_nnc_sycl_hadamard_256_block(const sycl::nd_item<1>& item)
+{
+	const sycl::sub_group sub_group = item.get_sub_group();
+	return item.get_group_linear_id() * sub_group.get_group_linear_range() + sub_group.get_group_linear_id();
+}
+
+// The rows are rotated back. The codes are integers, thus, this only rounds once, when it multiplies them by the scale.
+template<int FORMAT, typename T>
+static void _ccv_nnc_sycl_dequantize_8i_rowwise_x_hadamard_256(sycl::queue& queue, const uint32_t* const input, const size_t row_length, const T* const scales, T* const output, const size_t output_length)
+{
+	using group_t = _ccv_nnc_sycl_8i_rowwise_x_group_t<FORMAT>;
+	using type = ccv_nnc_sycl_compute_t<T>;
+	static_assert(16 % group_t::size == 0, "a work-item has 16 values");
+	const size_t block_count = output_length / CCV_NNC_SYCL_HADAMARD_SIZE;
+	const uint32_t blocks_per_row = (uint32_t)(row_length / CCV_NNC_SYCL_HADAMARD_SIZE);
+	const bool is_aligned = ((uintptr_t)output & (sizeof(T) * 8 - 1)) == 0;
+	queue.parallel_for(_ccv_nnc_sycl_hadamard_256_nd_range(block_count), [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(CCV_NNC_SYCL_HADAMARD_SUB_GROUP_SIZE)]] {
+		const size_t block = _ccv_nnc_sycl_hadamard_256_block(item);
+		if (block >= block_count)
+			return;
+		const sycl::sub_group sub_group = item.get_sub_group();
+		const size_t i = block * 16 + sub_group.get_local_linear_id();
+		int codes[16];
+		for (int x = 0; x < 16; x += group_t::size)
+			_ccv_nnc_sycl_8i_rowwise_x_group<FORMAT>(input, i * (16 / group_t::size) + x / group_t::size, codes + x);
+		float rotated[16];
+		for (int x = 0; x < 16; x++)
+			rotated[x] = (float)codes[x];
+		ccv_nnc_sycl_hadamard_256(sub_group, rotated);
+		const type scale = (type)scales[(uint32_t)block / blocks_per_row] * (type)0.0625;
+		T values[16];
+		for (int x = 0; x < 16; x++)
+			values[x] = (T)((type)rotated[x] * scale);
+		_ccv_nnc_sycl_hadamard_256_store(output + i * 16, values, is_aligned);
+	});
+}
+
+template<typename T>
+static void _ccv_nnc_sycl_hadamard_256(sycl::queue& queue, const ccv_nnc_sycl_views_t<2>& views, const T* const a, const int64_t a_stride, T* const b)
+{
+	const ccv_nnc_sycl_views_t<2> v = views;
+	const size_t count = views.count;
+	const bool is_32_bit = count <= UINT32_MAX;
+	using vector = sycl::vec<typename ccv_nnc_sycl_bits_t<sizeof(T)>::type, 8>;
+	const auto is_aligned = [&](const int i, const T* const ptr) {
+		bool aligned = ((uintptr_t)ptr & (sizeof(vector) - 1)) == 0;
+		for (int j = 0; j < v.nd; j++)
+			aligned = aligned && (v.dim[j] == 1 || v.stride[i][j] % 8 == 0);
+		return aligned;
+	};
+	const bool a_is_aligned = a_stride == 1 && is_aligned(0, a);
+	const bool b_is_aligned = is_aligned(1, b);
+	queue.parallel_for(_ccv_nnc_sycl_hadamard_256_nd_range(count), [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(CCV_NNC_SYCL_HADAMARD_SUB_GROUP_SIZE)]] {
+		const size_t block = _ccv_nnc_sycl_hadamard_256_block(item);
+		if (block >= count)
+			return;
+		const sycl::sub_group sub_group = item.get_sub_group();
+		const int64_t first = (int64_t)sub_group.get_local_linear_id() * 16;
+		int64_t offset[2];
+		ccv_nnc_sycl_unravel<2>(v.nd, v.dim, v.stride, block, is_32_bit, offset);
+		const T* const row = a + offset[0] + first * a_stride;
+		float rotated[16];
+		if (a_is_aligned)
+			for (int x = 0; x < 16; x += 8)
+			{
+				const vector values = *(const vector*)(row + x);
+				for (int y = 0; y < 8; y++)
+				{
+					const typename vector::element_type value = values[y];
+					rotated[x + y] = (float)sycl::bit_cast<T>(value);
+				}
+			}
+		else
+			for (int x = 0; x < 16; x++)
+				rotated[x] = (float)row[x * a_stride];
+		ccv_nnc_sycl_hadamard_256(sub_group, rotated);
+		T values[16];
+		for (int x = 0; x < 16; x++)
+			values[x] = (T)(rotated[x] * 0.0625f);
+		_ccv_nnc_sycl_hadamard_256_store(b + offset[1] + first, values, b_is_aligned);
+	});
+}
+
+void ccv_nnc_sycl_hadamard_256_launch(sycl::queue& queue, const ccv_nnc_sycl_views_t<2>& views, const int datatype, const void* const a, const int64_t a_stride, void* const b)
+{
+	if (!views.count)
+		return;
+	const int result = ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(datatype, [&](const auto type) {
+		using T = typename decltype(type)::type;
+		_ccv_nnc_sycl_hadamard_256(queue, views, (const T*)a, a_stride, (T*)b);
+	});
+	if (result != CCV_NNC_EXEC_SUCCESS)
+		throw std::invalid_argument("cannot rotate this data type");
+}
+
 static size_t _ccv_nnc_sycl_8i_rowwise_x_scale_offset(const int datatype, const size_t input_length, const size_t row_length, const int format, const size_t output_length)
 {
-	switch (format)
+	switch (format & ~CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
 	{
 		case CCV_NNC_QX_8I_ROWWISE_Q6_K:
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
@@ -264,8 +393,10 @@ static size_t _ccv_nnc_sycl_8i_rowwise_x_scale_offset(const int datatype, const 
 		case CCV_NNC_QX_8I_ROWWISE_Q2_K:
 			break;
 		default:
-			throw std::invalid_argument("the packed row-wise int8 format " + std::to_string(format) + " is not supported, only Q2_K to Q6_K without Hadamard are");
+			throw std::invalid_argument("the packed row-wise int8 format " + std::to_string(format) + " is not supported, only Q2_K to Q6_K are, with or without Hadamard");
 	}
+	if ((format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && row_length % CCV_NNC_SYCL_HADAMARD_SIZE != 0)
+		throw std::invalid_argument("packed row-wise int8 data with Hadamard needs rows of a multiple of 256");
 	if (row_length == 0 || output_length % row_length != 0)
 		throw std::invalid_argument("the size of the packed row-wise int8 data doesn't match its shape");
 	const size_t row_count = output_length / row_length;
@@ -278,22 +409,32 @@ static size_t _ccv_nnc_sycl_8i_rowwise_x_scale_offset(const int datatype, const 
 template<typename T>
 static void _ccv_nnc_sycl_dequantize_8i_rowwise_x_format(sycl::queue& queue, const void* const input, const size_t row_length, const int format, const T* const scales, T* const output, const size_t output_length)
 {
-	switch (format)
+	const auto dequantize = [&](const auto codec) {
+		constexpr int FORMAT = decltype(codec)::value;
+		if constexpr (!std::is_same_v<T, int8_t>) // The rotated codes would not be integers of 8 bits.
+			if (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+			{
+				_ccv_nnc_sycl_dequantize_8i_rowwise_x_hadamard_256<FORMAT>(queue, (const uint32_t*)input, row_length, scales, output, output_length);
+				return;
+			}
+		_ccv_nnc_sycl_dequantize_8i_rowwise_x<FORMAT>(queue, (const uint32_t*)input, row_length, scales, output, output_length);
+	};
+	switch (format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)
 	{
 		case CCV_NNC_QX_8I_ROWWISE_Q6_K:
-			_ccv_nnc_sycl_dequantize_8i_rowwise_x<CCV_NNC_QX_8I_ROWWISE_Q6_K>(queue, (const uint32_t*)input, row_length, scales, output, output_length);
+			dequantize(std::integral_constant<int, CCV_NNC_QX_8I_ROWWISE_Q6_K>());
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
-			_ccv_nnc_sycl_dequantize_8i_rowwise_x<CCV_NNC_QX_8I_ROWWISE_Q5_K>(queue, (const uint32_t*)input, row_length, scales, output, output_length);
+			dequantize(std::integral_constant<int, CCV_NNC_QX_8I_ROWWISE_Q5_K>());
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q4_K:
-			_ccv_nnc_sycl_dequantize_8i_rowwise_x<CCV_NNC_QX_8I_ROWWISE_Q4_K>(queue, (const uint32_t*)input, row_length, scales, output, output_length);
+			dequantize(std::integral_constant<int, CCV_NNC_QX_8I_ROWWISE_Q4_K>());
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q3_K:
-			_ccv_nnc_sycl_dequantize_8i_rowwise_x<CCV_NNC_QX_8I_ROWWISE_Q3_K>(queue, (const uint32_t*)input, row_length, scales, output, output_length);
+			dequantize(std::integral_constant<int, CCV_NNC_QX_8I_ROWWISE_Q3_K>());
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q2_K:
-			_ccv_nnc_sycl_dequantize_8i_rowwise_x<CCV_NNC_QX_8I_ROWWISE_Q2_K>(queue, (const uint32_t*)input, row_length, scales, output, output_length);
+			dequantize(std::integral_constant<int, CCV_NNC_QX_8I_ROWWISE_Q2_K>());
 			break;
 	}
 }
@@ -421,15 +562,34 @@ void ccv_nnc_compat_decode_qx(const void* input, const ccv_nnc_tensor_param_t pa
 	});
 }
 
-// No published model uses the Hadamard rotation.
+// Many published models have weights with the Hadamard rotation, for example the 4-bit S versions of Draw Things. The commands of this backend
+// rotate in ccv_nnc_sycl_decode_qx, or in GEMM, these two are only here for callers in C.
+static void _ccv_nnc_sycl_hadamard_256_contiguous(sycl::queue& queue, const void* const input, const int datatype, const size_t length, void* const output)
+{
+	if (length % CCV_NNC_SYCL_HADAMARD_SIZE != 0)
+		throw std::invalid_argument("can only rotate blocks of 256 values");
+	ccv_nnc_sycl_views_t<2> views = {};
+	views.nd = 1;
+	views.dim[0] = views.count = length / CCV_NNC_SYCL_HADAMARD_SIZE;
+	views.stride[0][0] = views.stride[1][0] = CCV_NNC_SYCL_HADAMARD_SIZE;
+	ccv_nnc_sycl_hadamard_256_launch(queue, views, datatype, input, 1, output);
+}
+
 void ccv_nnc_compat_dequantize_8i_rowwise_x_fp_hadamard_256(const void* input, const int datatype, const size_t input_length, const size_t row_length, const int format, void* output, const size_t output_length, const void* activation, const size_t activation_length, void* activation_output, ccv_nnc_stream_context_t* const stream_context)
 {
-	fprintf(stderr, "[ccv_nnc] %s: not supported on SYCL\n", __func__);
+	_ccv_nnc_sycl_decode(__func__, output, stream_context, [&](sycl::queue& queue) {
+		_ccv_nnc_sycl_dequantize_8i_rowwise_x_launch(queue, input, datatype, input_length, row_length, format & ~CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, output, output_length);
+	});
+	ccv_nnc_compat_hadamard_256(activation, datatype, activation_length, activation_output, stream_context);
 }
 
 void ccv_nnc_compat_hadamard_256(const void* input, const int datatype, const size_t length, void* output, ccv_nnc_stream_context_t* const stream_context)
 {
-	fprintf(stderr, "[ccv_nnc] %s: not supported on SYCL\n", __func__);
+	if (!length) // Then, there may be no memory for it either.
+		return;
+	_ccv_nnc_sycl_decode(__func__, output, stream_context, [&](sycl::queue& queue) {
+		_ccv_nnc_sycl_hadamard_256_contiguous(queue, input, datatype, length, output);
+	});
 }
 
 // oneDNN multiplies row-wise int8 weights directly, a command doesn't need these.

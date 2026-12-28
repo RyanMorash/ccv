@@ -1017,7 +1017,8 @@ CCV_WARN_UNUSED(static inline size_t) ccv_nnc_sycl_dense_workspace_size(const cc
 // Throws if the format is not supported.
 void ccv_nnc_sycl_decode_qx(const void* const input, const ccv_nnc_tensor_param_t params, void* const output, ccv_nnc_stream_context_t* const stream_context);
 
-// The int8 codes of a packed row-wise tensor, then, from the next multiple of 128 bytes on, the scale of each row. Throws too.
+// The int8 codes of a packed row-wise tensor, then, from the next multiple of 128 bytes on, the scale of each row. Throws too. With
+// CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, these are the codes as they are stored, of W R. See below.
 void ccv_nnc_sycl_unpack_8i_rowwise_x(const void* const input, const ccv_nnc_tensor_param_t params, void* const output, ccv_nnc_stream_context_t* const stream_context);
 
 CCV_WARN_UNUSED(static inline const uint8_t*) ccv_nnc_sycl_dense_data(const ccv_nnc_tensor_t* const tensor, void* const workspace, ccv_nnc_stream_context_t* const stream_context)
@@ -1027,6 +1028,49 @@ CCV_WARN_UNUSED(static inline const uint8_t*) ccv_nnc_sycl_dense_data(const ccv_
 	ccv_nnc_sycl_decode_qx(tensor->data.u8, tensor->info, workspace, stream_context);
 	return (const uint8_t*)workspace;
 }
+
+// MARK - Hadamard
+
+// With CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, a tensor has the codes of W R rather than of W. For every 256 columns, R is the Kronecker
+// product H x H x H x H / 16, where H is 4x4, and 1 except for -1 on the anti-diagonal. R is symmetric and its own inverse. Thus, either
+// rotate what is stored once more to get W (ccv_nnc_sycl_decode_qx does), or leave it, and rotate the other side: a W^T = (a R) (W R)^T.
+enum {
+	CCV_NNC_SYCL_HADAMARD_SIZE = 256,
+	CCV_NNC_SYCL_HADAMARD_SUB_GROUP_SIZE = 16 // Work-item i has 16 consecutive values, from i * 16 on.
+};
+
+template<typename T>
+static inline void ccv_nnc_sycl_hadamard_4(T* const v, const int stride)
+{
+	const T ab = v[0] + v[stride], a_b = v[0] - v[stride];
+	const T cd = v[stride * 2] + v[stride * 3], c_d = v[stride * 2] - v[stride * 3];
+	v[0] = ab + c_d;
+	v[stride] = ab - c_d;
+	v[stride * 2] = cd + a_b;
+	v[stride * 3] = cd - a_b;
+}
+
+// Rotates the 256 values of a sub-group, without the factor of 1 / 16. Integers of 8 bits stay exact in FP32.
+template<typename T>
+static inline void ccv_nnc_sycl_hadamard_256(const sycl::sub_group& sub_group, T (&v)[CCV_NNC_SYCL_HADAMARD_SIZE / CCV_NNC_SYCL_HADAMARD_SUB_GROUP_SIZE])
+{
+	for (int i = 0; i < 16; i += 4)
+		ccv_nnc_sycl_hadamard_4(v + i, 1);
+	for (int i = 0; i < 4; i++)
+		ccv_nnc_sycl_hadamard_4(v + i, 4);
+	// The same between the work-items, bits 0 and 1 of the id first, then 2 and 3.
+	for (int mask = 1; mask < 16; mask *= 4)
+		for (int i = 0; i < 16; i++)
+		{
+			const T other = sycl::permute_group_by_xor(sub_group, v[i], mask);
+			const T difference = v[i] - other;
+			v[i] = v[i] + other + sycl::permute_group_by_xor(sub_group, difference, mask * 2);
+		}
+}
+
+// b = a R. views are over the blocks of 256 values in {a, b}. The values of a block are a_stride elements apart in a, and contiguous in b.
+// Throws for any data type other than FP32, FP16 and BF16.
+void ccv_nnc_sycl_hadamard_256_launch(sycl::queue& queue, const ccv_nnc_sycl_views_t<2>& views, const int datatype, const void* const a, const int64_t a_stride, void* const b);
 
 // MARK - Weight Cache
 

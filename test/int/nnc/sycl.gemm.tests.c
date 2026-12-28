@@ -143,6 +143,30 @@ static ccv_nnc_tensor_t* _quantize(const ccv_nnc_tensor_t* const w, const int fo
 	return q;
 }
 
+// Multiplies rows with the rotation of CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, by its definition: the Kronecker product of four 4x4 matrices,
+// which are 1 except for -1 on the anti-diagonal, divided by 16.
+static void _rotate(float* const row, const int k)
+{
+	int i, j, x, digit;
+	for (i = 0; i < k; i += 256)
+	{
+		float rotated[256];
+		for (j = 0; j < 256; j++)
+		{
+			double sum = 0;
+			for (x = 0; x < 256; x++)
+			{
+				int is_negative = 0;
+				for (digit = 0; digit < 8; digit += 2)
+					is_negative ^= ((j >> digit) & 3) + ((x >> digit) & 3) == 3;
+				sum += is_negative ? -row[i + x] : row[i + x];
+			}
+			rotated[j] = sum / 16;
+		}
+		memcpy(row + i, rotated, sizeof(rotated));
+	}
+}
+
 // a * w^T + bias against double precision, for some of the rows: the largest difference relative to max(1, |expected|). With
 // is_8i, the reference quantizes the activations like the CUDA backend does.
 static double _max_rel_diff(const int device_id, const int datatypes[4], const int format, const int use_bias, const int m, const int n, const int k, const int is_8i)
@@ -172,11 +196,15 @@ static double _max_rel_diff(const int device_id, const int datatypes[4], const i
 		float* const row = a_values + (size_t)i * k;
 		if (is_8i)
 		{
+			if (format > 0 && (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256))
+				_rotate(row, k);
 			float max_value = 0;
 			for (x = 0; x < k; x++)
 				max_value = ccv_max(max_value, fabsf(row[x]));
 			for (x = 0; x < k; x++)
 				row[x] = ccv_clamp(rintf(row[x] * (127.f / max_value)), -127, 127) * (max_value / 127.f);
+			if (format > 0 && (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256))
+				_rotate(row, k);
 		}
 		for (j = 0; j < n; j++)
 		{
@@ -276,6 +304,294 @@ TEST_CASE("large gemm with row-wise int8 weights quantizes the activations like 
 	REQUIRE(fewer <= _tolerance(CCV_16F), "the largest difference is %g", fewer);
 }
 
+// Either the rotated activations or the plain weights are rounded to 16 bits. This adds an error as large as the one from rounding the
+// output (L2, BF16: 0.0017 for the output alone, 0.0024 with it), but it doesn't get smaller where the output is close to 0.
+enum {
+	ROTATED = 3
+};
+
+TEST_CASE("gemm with rotated weights")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_GPU_SYCL));
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	const int codecs[] = { CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_Q3_K, CCV_NNC_QX_8I_ROWWISE_Q4_K, CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K };
+	const int sizes[][3] = { { 37, 130, 512 }, { 1, 65, 256 }, { 3, 1, 1280 }, { 200, 33, 768 } }; // Rows, columns of the output, and of the input.
+	int d, f, i, j;
+	for (d = 0; d < device_count; d++)
+		for (f = 0; f < 5; f++)
+			for (i = 0; i < 9; i++)
+				for (j = 0; j < 4; j++)
+				{
+					const int datatypes[] = { _datatypes[i % 3], _datatypes[i / 3], _datatypes[i / 3], _datatypes[i % 3] };
+					const double max_rel = _max_rel_diff(d, datatypes, codecs[f] | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, i & 1, sizes[j][0], sizes[j][1], sizes[j][2], 0);
+					REQUIRE(max_rel <= ROTATED * _tolerance(datatypes[3]), "GPU %d, codec %d, mix %d, size %d: the largest difference is %g", d, codecs[f], i, j, max_rel);
+				}
+	// Large ones quantize the activations after the rotation. More blocks than there are sub-groups, and fewer.
+	// The last one has fewer columns in the output, that keeps the activations in 16 bits only without the rotation.
+	const int large[][3] = { { 1025, 1537, 1536 }, { 1030, 2560, 2560 }, { 1027, 1536, 2048 } };
+	const char* const setting = getenv("CCV_SYCL_GEMM_INT8_ACTIVATIONS");
+	if (setting && atoi(setting) == 0) // Then, there is no difference to the ones above.
+		return;
+	for (d = 0; d < device_count; d++)
+		for (f = 0; f < 5; f++)
+			for (i = 0; i < 2; i++)
+				for (j = f == 2 ? 0 : 1; j < 3; j++)
+				{
+					const int datatype = i ? CCV_16BF : CCV_16F;
+					const int datatypes[] = { datatype, datatype, datatype, datatype };
+					const double max_rel = _max_rel_diff(d, datatypes, codecs[f] | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, 1, large[j][0], large[j][1], large[j][2], 1);
+					// Half of the largest value is exactly between two codes, and the last bit of the rotation decides. One code more or less
+					// is as much as rounding a BF16 output is, with and without the rotation.
+					REQUIRE(max_rel <= 2 * _tolerance(datatype), "GPU %d, codec %d, data type %d, size %d: the largest difference is %g", d, codecs[f], i, j, max_rel);
+				}
+}
+
+TEST_CASE("large gemm with rotated weights doesn't depend on where the activations are")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_GPU_SYCL));
+	enum { M = 1030, N = 1536, K = 2048 }; // Fewer columns in the output, these take 8-bit activations too.
+	// Contiguous, not aligned, rows with a stride that is not a multiple of 8, and transposed.
+	static const struct {
+		int offset, pad, transpose;
+	} layouts[] = { { 0, 0, 0 }, { 1, 0, 0 }, { 8, 3, 0 }, { 3, 8, 0 }, { 0, 0, 1 }, { 5, 2, 1 } };
+	enum { LAYOUTS = sizeof(layouts) / sizeof(layouts[0]) };
+	const char* const setting = getenv("CCV_SYCL_GEMM_INT8_ACTIVATIONS");
+	const int is_8i = !setting || atoi(setting) != 0;
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	int d, i, j, t, x;
+	// The first block of every other row, times the rotation, is a single value of 320000. That doesn't fit into FP16, but everything else
+	// does: the activations, and the output. With 8-bit activations, the rotation is in FP32.
+	float block[256] = { 320000 };
+	_rotate(block, 256);
+	for (d = 0; d < device_count; d++)
+		for (t = 0; t < 2; t++)
+		{
+			const int datatype = t ? CCV_16BF : CCV_16F;
+			dsfmt_t dsfmt;
+			dsfmt_init_gen_rand(&dsfmt, 5);
+			ccv_nnc_tensor_t* const w = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, N, K), datatype, 0.001);
+			float* const values = (float*)ccmalloc(sizeof(float) * M * K);
+			for (i = 0; i < M * K; i++)
+				values[i] = dsfmt_genrand_open_close(&dsfmt) * 2 - 1;
+			if (is_8i)
+				for (i = 0; i < M; i += 2)
+					memcpy(values + i * K, block, sizeof(block));
+			float* const w_values = _values(w);
+			ccv_nnc_tensor_t* const q = _quantize(w, CCV_NNC_QX_8I_ROWWISE_Q4_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, w_values);
+			ccfree(w_values);
+			ccv_nnc_tensor_t* const gw = _to_gpu(q, d);
+			float* first = 0;
+			for (i = 0; i < LAYOUTS; i++)
+			{
+				const int rows = layouts[i].transpose ? K : M, cols = layouts[i].transpose ? M : K;
+				const int stride = cols + layouts[i].pad;
+				const size_t size = layouts[i].offset + (size_t)rows * stride;
+				float* const a_values = (float*)ccmalloc(sizeof(float) * size);
+				for (j = 0; j < size; j++)
+					a_values[j] = 1e4; // Outside of the view, to be noticed.
+				for (j = 0; j < M; j++)
+					for (x = 0; x < K; x++)
+						a_values[layouts[i].offset + (layouts[i].transpose ? (size_t)x * stride + j : (size_t)j * stride + x)] = values[j * K + x];
+				ccv_nnc_tensor_param_t params = CPU_TENSOR_NHWC(32F, (int)size);
+				params.datatype = datatype;
+				ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, params, 0);
+				parity_from_float(a_values, a->data.u8, size, datatype);
+				ccfree(a_values);
+				ccv_nnc_tensor_t* const ga = _to_gpu(a, d);
+				params = ga->info;
+				params.dim[0] = rows, params.dim[1] = cols;
+				ccv_nnc_tensor_view_t view = ccv_nnc_tensor_view(ga, params, DIM_ALLOC(0, layouts[i].offset), DIM_ALLOC(stride, 1));
+				params.dim[0] = M, params.dim[1] = N;
+				ccv_nnc_tensor_t* const gb = ccv_nnc_tensor_new(0, params, 0);
+				ccv_nnc_cmd_t cmd = CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1));
+				if (layouts[i].transpose)
+					cmd.info.blas.transpose_a[1] = 1;
+				REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)&view, gw), TENSOR_LIST(gb), 0), CCV_NNC_EXEC_SUCCESS, "GPU %d, %s, layout %d should succeed", d, parity_datatype_name(datatype), i);
+				float* const b_values = _values_from_gpu(gb);
+				int nonfinite = 0;
+				for (j = 0; j < M * N; j++)
+					nonfinite += !isfinite(b_values[j]);
+				REQUIRE_EQ(nonfinite, 0, "GPU %d, %s, layout %d: %d values are not finite", d, parity_datatype_name(datatype), i, nonfinite);
+				if (first)
+					{ REQUIRE(memcmp(first, b_values, sizeof(float) * M * N) == 0, "GPU %d, %s, layout %d should have the same bits as without a view", d, parity_datatype_name(datatype), i); }
+				else {
+					// The row with the large block, and one without.
+					for (j = 0; j < 2; j++)
+						for (x = 0; x < 2; x++)
+							{ REQUIRE(b_values[j * N + x] != 0, "there should be a result"); }
+				}
+				if (first)
+					ccfree(b_values);
+				else
+					first = b_values;
+				ccv_nnc_tensor_free(a);
+				ccv_nnc_tensor_free(ga);
+				ccv_nnc_tensor_free(gb);
+			}
+			ccfree(first);
+			ccfree(values);
+			ccv_nnc_tensor_free(w);
+			ccv_nnc_tensor_free(q);
+			ccv_nnc_tensor_free(gw);
+		}
+}
+
+TEST_CASE("rotation and rotated weights for callers in C")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_GPU_SYCL));
+	enum { M = 9, N = 21, K = 768 };
+	int i, t;
+	for (t = 0; t < 3; t++)
+	{
+		const int datatype = _datatypes[t];
+		const float tolerance = datatype == CCV_32F ? 1e-5 : (datatype == CCV_16F ? 2e-3 : 2e-2);
+		dsfmt_t dsfmt;
+		dsfmt_init_gen_rand(&dsfmt, 6);
+		ccv_nnc_tensor_t* const a = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, M, K), datatype, 1);
+		ccv_nnc_tensor_t* const w = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, N, K), datatype, 1);
+		float* const a_values = _values(a);
+		float* const w_values = _values(w);
+		ccv_nnc_tensor_t* const q = _quantize(w, CCV_NNC_QX_8I_ROWWISE_Q5_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, w_values);
+		// What is stored is W R.
+		for (i = 0; i < M; i++)
+			_rotate(a_values + i * K, K);
+		for (i = 0; i < N; i++)
+			_rotate(w_values + i * K, K);
+		ccv_nnc_tensor_t* const ga = _to_gpu(a, 0);
+		ccv_nnc_tensor_t* const gq = _to_gpu(q, 0);
+		ccv_nnc_tensor_t* const ga_rotated = ccv_nnc_tensor_new(0, ga->info, 0);
+		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, _gpu_params(w->info, 0), 0);
+		const size_t size = ccv_nnc_tensor_data_size_without_padding(q->info);
+		ccv_nnc_compat_dequantize_8i_rowwise_x_fp_hadamard_256(gq->data.u8, datatype, size, K, q->info.reserved, gw->data.u8, N * K, ga->data.u8, M * K, ga_rotated->data.u8, 0);
+		float* const rotated = _values_from_gpu(ga_rotated);
+		float* const stored = _values_from_gpu(gw);
+		for (i = 0; i < M * K; i++)
+			REQUIRE_EQ_WITH_TOLERANCE(rotated[i], a_values[i], tolerance, "%s, activation %d", parity_datatype_name(datatype), i);
+		for (i = 0; i < N * K; i++)
+			REQUIRE_EQ_WITH_TOLERANCE(stored[i], w_values[i], tolerance, "%s, weight %d", parity_datatype_name(datatype), i);
+		// Activations are optional, and the rotation works in place.
+		ccv_nnc_cmd_exec(CMD_SET_FORWARD(0), ccv_nnc_no_hint, 0, TENSOR_LIST(), TENSOR_LIST(gw), 0);
+		ccv_nnc_compat_dequantize_8i_rowwise_x_fp_hadamard_256(gq->data.u8, datatype, size, K, q->info.reserved, gw->data.u8, N * K, 0, 0, 0, 0);
+		ccv_nnc_compat_hadamard_256(ga->data.u8, datatype, M * K, ga->data.u8, 0);
+		float* const in_place = _values_from_gpu(ga);
+		float* const without = _values_from_gpu(gw);
+		REQUIRE(memcmp(in_place, rotated, sizeof(float) * M * K) == 0, "%s: in place should be the same", parity_datatype_name(datatype));
+		REQUIRE(memcmp(without, stored, sizeof(float) * N * K) == 0, "%s: should be the same without activations", parity_datatype_name(datatype));
+		ccfree(rotated);
+		ccfree(stored);
+		ccfree(in_place);
+		ccfree(without);
+		ccfree(a_values);
+		ccfree(w_values);
+		ccv_nnc_tensor_free(a);
+		ccv_nnc_tensor_free(w);
+		ccv_nnc_tensor_free(q);
+		ccv_nnc_tensor_free(ga);
+		ccv_nnc_tensor_free(gq);
+		ccv_nnc_tensor_free(ga_rotated);
+		ccv_nnc_tensor_free(gw);
+	}
+}
+
+typedef struct {
+	const char* name;
+	int transpose_a;
+	int transpose_w;
+	int batch; // 0 if a has 2 dimensions.
+	int w_batch;
+	int m, n, k;
+	int is_view; // Every row of a has a stride, and it doesn't start at a multiple of 4 bytes.
+	int bias;
+} rotated_layout_t;
+
+TEST_CASE("gemm with rotated weights in every layout")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_GPU_SYCL));
+	// The rows of 256 are along k, if the weights are transposed, otherwise along n. Then, only the plain weights can be multiplied.
+	static const rotated_layout_t layouts[] = {
+		{ .name = "batched", .transpose_w = 1, .batch = 3, .m = 21, .n = 40, .k = 512, .bias = 1 },
+		{ .name = "one batch", .transpose_w = 1, .batch = 1, .m = 21, .n = 40, .k = 256 },
+		{ .name = "a view", .transpose_w = 1, .m = 21, .n = 40, .k = 768, .is_view = 1, .bias = 1 },
+		{ .name = "a batched view", .transpose_w = 1, .batch = 2, .m = 21, .n = 40, .k = 256, .is_view = 1 },
+		{ .name = "a transposed", .transpose_a = 1, .transpose_w = 1, .m = 21, .n = 40, .k = 512, .bias = 1 },
+		{ .name = "a batched, transposed view", .transpose_a = 1, .transpose_w = 1, .batch = 2, .m = 33, .n = 40, .k = 512, .is_view = 1 },
+		{ .name = "w not transposed", .m = 21, .n = 512, .k = 40, .bias = 1 },
+		{ .name = "none transposed, batched view", .batch = 2, .m = 21, .n = 256, .k = 256, .is_view = 1 },
+		{ .name = "a transposed, w not", .transpose_a = 1, .batch = 2, .m = 21, .n = 256, .k = 65 },
+		{ .name = "a matrix of weights for each batch", .transpose_w = 1, .batch = 2, .w_batch = 2, .m = 21, .n = 40, .k = 512 },
+		{ .name = "one row of a large view", .transpose_w = 1, .m = 1, .n = 1, .k = 1024, .is_view = 1 },
+	};
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	int d, i, j, t, x, y;
+	for (d = 0; d < device_count; d++)
+		for (i = 0; i < sizeof(layouts) / sizeof(layouts[0]); i++)
+			for (t = 0; t < 3; t++)
+			{
+				const rotated_layout_t l = layouts[i];
+				const int datatype = _datatypes[t];
+				const int batch = ccv_max(l.batch, 1);
+				const int nd = l.batch ? 3 : 2;
+				const int a_rows = l.transpose_a ? l.k : l.m, a_cols = l.transpose_a ? l.m : l.k;
+				const int w_rows = l.transpose_w ? l.n : l.k, w_cols = l.transpose_w ? l.k : l.n;
+				dsfmt_t dsfmt;
+				dsfmt_init_gen_rand(&dsfmt, i);
+				// A view is in a tensor that has more of everything.
+				const int border = l.is_view ? 5 : 0;
+				const int stride = a_cols + border * 3;
+				ccv_nnc_tensor_param_t params = l.batch ? CPU_TENSOR_NHWC(32F, batch, a_rows + border, stride) : CPU_TENSOR_NHWC(32F, a_rows + border, stride);
+				ccv_nnc_tensor_t* const a = _random_tensor(&dsfmt, params, datatype, 2);
+				ccv_nnc_tensor_t* const w = _random_tensor(&dsfmt, l.w_batch ? CPU_TENSOR_NHWC(32F, l.w_batch, w_rows, w_cols) : CPU_TENSOR_NHWC(32F, w_rows, w_cols), datatype, 0.1);
+				ccv_nnc_tensor_t* const bias = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, l.n), datatype, 1);
+				float* const a_values = _values(a);
+				float* const w_values = _values(w);
+				float* const bias_values = _values(bias);
+				ccv_nnc_tensor_t* const q = _quantize(w, (i % 2 ? CCV_NNC_QX_8I_ROWWISE_Q4_K : CCV_NNC_QX_8I_ROWWISE_Q6_K) | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, w_values);
+				ccv_nnc_tensor_t* const ga = _to_gpu(a, d);
+				ccv_nnc_tensor_t* const gw = _to_gpu(q, d);
+				ccv_nnc_tensor_t* const gbias = _to_gpu(bias, d);
+				params = ga->info;
+				params.dim[nd - 2] = a_rows;
+				params.dim[nd - 1] = a_cols;
+				ccv_nnc_tensor_view_t view = l.batch ? ccv_nnc_tensor_view(ga, params, DIM_ALLOC(0, border, border), DIM_ALLOC((a_rows + border) * stride, stride, 1)) : ccv_nnc_tensor_view(ga, params, DIM_ALLOC(border, border), DIM_ALLOC(stride, 1));
+				params.dim[nd - 2] = l.m;
+				params.dim[nd - 1] = l.n;
+				ccv_nnc_tensor_t* const gb = ccv_nnc_tensor_new(0, params, 0);
+				ccv_nnc_cmd_t cmd = CMD_GEMM_FORWARD();
+				if (l.transpose_a)
+					cmd.info.blas.transpose_a[0] = nd - 2, cmd.info.blas.transpose_a[1] = nd - 1;
+				if (l.transpose_w)
+					cmd.info.blas.transpose_b[0] = l.w_batch ? 1 : 0, cmd.info.blas.transpose_b[1] = l.w_batch ? 2 : 1;
+				REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(l.is_view ? (ccv_nnc_tensor_t*)&view : ga, gw, l.bias ? gbias : 0), TENSOR_LIST(gb), 0), CCV_NNC_EXEC_SUCCESS, "GPU %d, %s, %s should succeed", d, l.name, parity_datatype_name(datatype));
+				float* const b_values = _values_from_gpu(gb);
+				double max_rel = 0;
+				for (j = 0; j < batch * l.m; j++)
+					for (y = 0; y < l.n; y++)
+					{
+						const float* const matrix = a_values + ((size_t)(j / l.m) * (a_rows + border) + border) * stride + border;
+						const float* const weights = w_values + (l.w_batch ? (size_t)(j / l.m) * w_rows * w_cols : 0);
+						double expected = l.bias ? bias_values[y] : 0;
+						for (x = 0; x < l.k; x++)
+							expected += (double)(l.transpose_a ? matrix[x * stride + j % l.m] : matrix[(j % l.m) * stride + x]) * (l.transpose_w ? weights[y * w_cols + x] : weights[x * w_cols + y]);
+						const double diff = fabs(b_values[(size_t)j * l.n + y] - expected) / ccv_max(1, fabs(expected));
+						if (!(diff <= max_rel))
+							max_rel = isnan(diff) ? HUGE_VAL : diff;
+					}
+				REQUIRE(max_rel <= ROTATED * _tolerance(datatype), "GPU %d, %s, %s: the largest difference is %g", d, l.name, parity_datatype_name(datatype), max_rel);
+				ccfree(a_values);
+				ccfree(w_values);
+				ccfree(bias_values);
+				ccfree(b_values);
+				ccv_nnc_tensor_free(a);
+				ccv_nnc_tensor_free(w);
+				ccv_nnc_tensor_free(bias);
+				ccv_nnc_tensor_free(q);
+				ccv_nnc_tensor_free(ga);
+				ccv_nnc_tensor_free(gw);
+				ccv_nnc_tensor_free(gbias);
+				ccv_nnc_tensor_free(gb);
+			}
+}
+
 TEST_CASE("gemm gives the same bits every time")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_GPU_SYCL));
@@ -368,16 +684,16 @@ TEST_CASE("large gemm quantizes the activations in parts")
 	static const int rows[] = { 0, 8000, 21000, M };
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	int d, i, j;
-	for (i = 0; i < 2; i++)
+	for (i = 0; i < 3; i++)
 	{
-		const int datatype = i ? CCV_16BF : CCV_16F;
+		const int datatype = i == 1 ? CCV_16BF : CCV_16F;
 		dsfmt_t dsfmt;
 		dsfmt_init_gen_rand(&dsfmt, 4);
 		ccv_nnc_tensor_t* const a = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, M, K), datatype, 2);
 		ccv_nnc_tensor_t* const w = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, N, K), datatype, 0.1);
 		ccv_nnc_tensor_t* const bias = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, N), datatype, 1);
 		float* const w_values = _values(w);
-		ccv_nnc_tensor_t* const q = _quantize(w, ROWWISE, w_values);
+		ccv_nnc_tensor_t* const q = _quantize(w, i == 2 ? (CCV_NNC_QX_8I_ROWWISE_Q6_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) : ROWWISE, w_values);
 		ccfree(w_values);
 		ccv_nnc_tensor_param_t b_params = CPU_TENSOR_NHWC(32F, M, N);
 		b_params.datatype = datatype;
@@ -425,14 +741,16 @@ TEST_CASE("gemm propagates NaN, Inf and overflow")
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	int d, i, j, t;
 	for (d = 0; d < device_count; d++)
-		for (t = 0; t < 3 * 3; t++)
+		for (t = 0; t < 5 * 3; t++)
 		{
 			const int datatype = _datatypes[t % 3];
-			// Dense, row-wise int8 weights, and large enough for int8 activations as well.
+			// Dense, row-wise int8 weights, large enough for int8 activations as well, and both of the latter with rotated weights.
 			const int is_quantized = t >= 3;
-			const int m = t >= 6 ? 1024 : 40;
-			const int n = t >= 6 ? 1536 : 64;
-			const int k = t >= 6 ? 1536 : 64;
+			const int is_large = (t >= 6 && t < 9) || t >= 12;
+			const int format = t >= 9 ? (CCV_NNC_QX_8I_ROWWISE_Q6_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) : ROWWISE;
+			const int m = is_large ? 1024 : 40;
+			const int n = is_large ? 1536 : 64;
+			const int k = is_large ? 1536 : (t >= 9 ? 256 : 64);
 			dsfmt_t dsfmt;
 			dsfmt_init_gen_rand(&dsfmt, 2);
 			ccv_nnc_tensor_t* const a = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, m, k), datatype, 1);
@@ -446,7 +764,7 @@ TEST_CASE("gemm propagates NaN, Inf and overflow")
 			parity_from_float(values, a->data.u8, m * k, datatype);
 			ccfree(values);
 			float* const w_values = _values(w);
-			ccv_nnc_tensor_t* const q = is_quantized ? _quantize(w, ROWWISE, w_values) : w;
+			ccv_nnc_tensor_t* const q = is_quantized ? _quantize(w, format, w_values) : w;
 			ccfree(w_values);
 			ccv_nnc_tensor_t* const ga = _to_gpu(a, d);
 			ccv_nnc_tensor_t* const gw = _to_gpu(q, d);
@@ -534,9 +852,9 @@ TEST_CASE("gemm with a bias that has contiguous batches instead of rows")
 TEST_CASE("segmented gemm skips negative indices and leaves the remaining rows")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_GPU_SYCL));
-	const int formats[] = { DENSE, ROWWISE, CCV_NNC_QX_8I_ROWWISE_Q4_K };
+	const int formats[] = { DENSE, ROWWISE, CCV_NNC_QX_8I_ROWWISE_Q4_K, CCV_NNC_QX_8I_ROWWISE_Q4_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, CCV_NNC_QX_8I_ROWWISE_Q6_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 };
 	int f, i, j, x;
-	for (f = 0; f < 3; f++)
+	for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
 	{
 		dsfmt_t dsfmt;
 		dsfmt_init_gen_rand(&dsfmt, 3);
@@ -617,6 +935,30 @@ TEST_CASE("gemm refuses shapes that don't match")
 	ccv_nnc_tensor_free(b);
 }
 
+TEST_CASE("gemm refuses formats that it doesn't support")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_GPU_SYCL));
+	const int formats[] = { CCV_NNC_QX_8I_ROWWISE_IQ2_S, CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_TMCQ_N16, CCV_NNC_QX_8I_ROWWISE_IQ2_S | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, CCV_NNC_QX_8I_ROWWISE_NVFP4 | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 };
+	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 8, 512), 0);
+	ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 8, 16), 0);
+	int i;
+	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
+	{
+		ccv_nnc_tensor_t* const w = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 16, 512), formats[i]), 0);
+		REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(a, w), TENSOR_LIST(b), 0), CCV_NNC_EXEC_INVALID, "format %x is not supported", formats[i]);
+		if (formats[i] == CCV_NNC_QX_8I_ROWWISE_TMCQ_N16)
+		{
+			// ccv_nnc_tensor_8i_rowwise_x would not make this one.
+			w->info.reserved |= CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
+			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(a, w), TENSOR_LIST(b), 0), CCV_NNC_EXEC_INVALID, "a tile cannot be rotated");
+			w->info.reserved = formats[i];
+		}
+		ccv_nnc_tensor_free(w);
+	}
+	ccv_nnc_tensor_free(a);
+	ccv_nnc_tensor_free(b);
+}
+
 // MARK - Weights that are kept
 
 // The backend keeps what it prepared of the weights (see "Weight Cache" in ccv_nnc_compat_sycl.cpp), from the second command on that uses
@@ -691,7 +1033,7 @@ TEST_CASE("gemm with quantized weights that change")
 {
 	static const struct {
 		int is_palette, format;
-	} formats[] = { { 1, 4 }, { 1, 5 }, { 1, 6 }, { 1, 8 }, { 0, CCV_NNC_QX_8I_ROWWISE_Q4_K }, { 0, CCV_NNC_QX_8I_ROWWISE_Q6_K } };
+	} formats[] = { { 1, 4 }, { 1, 5 }, { 1, 6 }, { 1, 8 }, { 0, CCV_NNC_QX_8I_ROWWISE_Q4_K }, { 0, CCV_NNC_QX_8I_ROWWISE_Q6_K }, { 0, CCV_NNC_QX_8I_ROWWISE_Q4_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 } };
 	enum { M = 300, N = 512, K = 1024, RUNS = 3 };
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	GUARD_ELSE_RETURN(device_count > 0);
@@ -828,35 +1170,107 @@ TEST_CASE("gemm with quantized weights that change")
 	}
 }
 
+TEST_CASE("the same quantized weights, with and without rotation")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_GPU_SYCL));
+	// The codes are at the same address each time. What is kept of them has to be another one if they are rotated or not, and if it is
+	// the codes (transposed weights) or the values.
+	enum { M = 300, N = 512, K = 1024, USES = 4, ROUNDS = 4 };
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	int i, j, round;
+	for (i = 0; i < device_count; i++)
+	{
+		dsfmt_t dsfmt;
+		dsfmt_init_gen_rand(&dsfmt, 1);
+		ccv_nnc_tensor_t* const hw = _quantized_weights(0, CCV_NNC_QX_8I_ROWWISE_Q4_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, N, K, 3);
+		ccv_nnc_tensor_t* const w = _to_gpu(hw, i);
+		ccv_nnc_tensor_t* a[2];
+		ccv_nnc_tensor_t* b[2];
+		for (j = 0; j < 2; j++)
+		{
+			ccv_nnc_tensor_t* const ha = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, M, j ? N : K), CCV_16F, 2);
+			a[j] = _to_gpu(ha, i);
+			b[j] = ccv_nnc_tensor_new(0, _gpu_params(CPU_TENSOR_NHWC(16F, M, j ? K : N), i), 0);
+			ccv_nnc_tensor_free(ha);
+		}
+		const ccv_nnc_cmd_t cmds[2] = { CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), CMD_GEMM_FORWARD(NO_TRANSPOSE, NO_TRANSPOSE) };
+		ccv_nnc_tensor_t* expected[USES];
+		int failed = 0;
+		for (j = 0; j < USES; j++) // From a copy that is new and only used once, nothing can be kept then.
+		{
+			ccv_nnc_tensor_param_t params = hw->info;
+			if (!(j & 1))
+				params.reserved &= ~CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
+			ccv_nnc_tensor_t view = ccv_nnc_tensor(hw->data.u8, params, 0);
+			ccv_nnc_tensor_t* const copy = _to_gpu(&view, i);
+			failed += ccv_nnc_cmd_exec(cmds[j / 2], ccv_nnc_no_hint, 0, TENSOR_LIST(a[j / 2], copy), TENSOR_LIST(b[j / 2]), 0) != CCV_NNC_EXEC_SUCCESS;
+			expected[j] = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, M, j / 2 ? K : N), 0);
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(b[j / 2]), TENSOR_LIST(expected[j]), 0);
+			ccv_nnc_tensor_free(copy);
+		}
+		REQUIRE_EQ(failed, 0, "all of them should run on GPU %d", i);
+		for (j = 0; j < USES; j += 2)
+			REQUIRE(memcmp(expected[j]->data.u8, expected[j + 1]->data.u8, ccv_nnc_tensor_data_size_without_padding(expected[j]->info)) != 0, "the rotation should make a difference");
+		size_t size, hit_count, new_count, last_hit_count;
+		ccv_nnc_sycl_weight_cache_info(i, &size, &last_hit_count, &new_count);
+		for (round = 0; round < ROUNDS; round++)
+			for (j = 0; j < USES; j++)
+			{
+				ccv_nnc_tensor_param_t params = w->info;
+				if (!(j & 1))
+					params.reserved &= ~CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
+				ccv_nnc_tensor_t view = ccv_nnc_tensor(w->data.u8, params, 0);
+				failed += ccv_nnc_cmd_exec(cmds[j / 2], ccv_nnc_no_hint, 0, TENSOR_LIST(a[j / 2], &view), TENSOR_LIST(b[j / 2]), 0) != CCV_NNC_EXEC_SUCCESS;
+				REQUIRE(!_is_different(b[j / 2], expected[j]), "use %d in round %d should give the same bits as with new weights on GPU %d", j, round, i);
+			}
+		REQUIRE_EQ(failed, 0, "all of them should run on GPU %d", i);
+		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &new_count);
+		if (!getenv("CCV_SYCL_WEIGHT_CACHE_MEMORY_MB"))
+			{ REQUIRE(hit_count - last_hit_count >= USES, "weights should be kept, otherwise this doesn't test it, there were %d", (int)(hit_count - last_hit_count)); }
+		for (j = 0; j < USES; j++)
+			ccv_nnc_tensor_free(expected[j]);
+		for (j = 0; j < 2; j++)
+		{
+			ccv_nnc_tensor_free(a[j]);
+			ccv_nnc_tensor_free(b[j]);
+		}
+		ccv_nnc_tensor_free(w);
+		ccv_nnc_tensor_free(hw);
+	}
+}
+
 TEST_CASE("gemm with quantized weights that are offloaded, and change")
 {
 	enum { M = 300, N = 2048, K = 1024, RUNS = 3 }; // Weights below 1 MiB are never offloaded.
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	GUARD_ELSE_RETURN(device_count > 0);
 	int i, j, k, round;
-	for (i = 0; i < device_count; i++)
+	for (i = 0; i < 2 * device_count; i++)
 	{
+		const int device_id = i / 2;
+		const int is_palette = i % 2 == 0;
+		const int format = is_palette ? 6 : CCV_NNC_QX_8I_ROWWISE_Q4_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
 		int type = CCV_STREAM_CONTEXT_GPU;
-		CCV_STREAM_SET_DEVICE_ID(type, i);
+		CCV_STREAM_SET_DEVICE_ID(type, device_id);
 		ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(type);
 		dsfmt_t dsfmt;
 		dsfmt_init_gen_rand(&dsfmt, 1);
 		ccv_nnc_tensor_t* const ha = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, M, K), CCV_16F, 2);
-		ccv_nnc_tensor_t* const a = _to_gpu(ha, i);
+		ccv_nnc_tensor_t* const a = _to_gpu(ha, device_id);
 		ccv_nnc_tensor_t* b[RUNS];
 		for (k = 0; k < RUNS; k++)
-			b[k] = ccv_nnc_tensor_new(0, _gpu_params(CPU_TENSOR_NHWC(16F, M, N), i), 0);
+			b[k] = ccv_nnc_tensor_new(0, _gpu_params(CPU_TENSOR_NHWC(16F, M, N), device_id), 0);
 		int failed = 0;
 		ccv_nnc_tensor_t* hw[3];
 		ccv_nnc_tensor_t* expected[3];
 		for (j = 0; j < 3; j++)
 		{
-			hw[j] = _quantized_weights(1, 6, N, K, j);
-			expected[j] = _expected_gemm(a, hw[j], i, &failed);
+			hw[j] = _quantized_weights(is_palette, format, N, K, j);
+			expected[j] = _expected_gemm(a, hw[j], device_id, &failed);
 		}
 		const size_t w_size = ccv_nnc_tensor_data_size_without_padding(hw[0]->info);
 		size_t size, hit_count, new_count, last_new_count;
-		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &last_new_count);
+		ccv_nnc_sycl_weight_cache_info(device_id, &size, &hit_count, &last_new_count);
 		// These are in system memory. What commands read is a copy on the GPU, and its place is used again and again.
 		for (round = 0; round < 6; round++)
 		{
@@ -865,7 +1279,7 @@ TEST_CASE("gemm with quantized weights that are offloaded, and change")
 			REQUIRE(fd >= 0, "should be able to create a file");
 			const ssize_t written = write(fd, hw[round % 3]->data.u8, w_size);
 			close(fd);
-			ccv_nnc_tensor_t* const w = written == w_size ? ccv_nnc_tensor_new_from_file(_gpu_params(hw[0]->info, i), path, 0, CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND) : 0;
+			ccv_nnc_tensor_t* const w = written == w_size ? ccv_nnc_tensor_new_from_file(_gpu_params(hw[0]->info, device_id), path, 0, CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND) : 0;
 			unlink(path);
 			REQUIRE(w && w->data.u8, "there should be system memory for this");
 			for (j = 0; j < 3; j++)
@@ -879,12 +1293,12 @@ TEST_CASE("gemm with quantized weights that are offloaded, and change")
 					_run_gemm(a, w, b[k], stream, &failed);
 				ccv_nnc_stream_context_wait(stream);
 				for (k = 0; k < RUNS; k++)
-					{ REQUIRE(!_is_different(b[k], expected[now]), "run %d after write %d in round %d should use the new weights on GPU %d", k, j, round, i); }
+					{ REQUIRE(!_is_different(b[k], expected[now]), "run %d after write %d in round %d should use the new weights, format %d on GPU %d", k, j, round, format, device_id); }
 			}
 			ccv_nnc_tensor_free(w);
 		}
 		REQUIRE_EQ(failed, 0, "all commands should run");
-		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &new_count);
+		ccv_nnc_sycl_weight_cache_info(device_id, &size, &hit_count, &new_count);
 		REQUIRE_EQ((int)(new_count - last_new_count), 0, "should not keep a second copy of what is offloaded");
 		ccv_nnc_stream_context_free(stream);
 		for (j = 0; j < 3; j++)
@@ -954,7 +1368,8 @@ TEST_CASE("threads that share quantized weights, and free their own")
 	ccv_nnc_tensor_t* expected[2 + THREADS];
 	for (i = 0; i < 2 + THREADS; i++)
 	{
-		hw[i] = _quantized_weights(1, 6, N, K, i);
+		// Half of the threads have rotated weights of their own.
+		hw[i] = i >= 2 && i % 2 ? _quantized_weights(0, CCV_NNC_QX_8I_ROWWISE_Q4_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, N, K, i) : _quantized_weights(1, 6, N, K, i);
 		expected[i] = _expected_gemm(a, hw[i], 0, &failed);
 	}
 	ccv_nnc_tensor_t* const w = _to_gpu(hw[0], 0);

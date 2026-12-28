@@ -43,7 +43,7 @@ PARITY_CASE("parity index select from quantized rows",
 	{ .name = "index select with row-wise int8, an odd number of columns", .cmd = CMD_INDEX_SELECT_FORWARD(), .input_size = 2, .inputs = { IN(NHWC(300, 131), .qx = PARITY_8I_ROWWISE), IN(INT(1001), 0, 300) }, .output_size = 1, .outputs = { NHWC(1001, 131) }, .kind = PARITY_POINTWISE, .k = 2, .views = PARITY_VIEWS })
 
 enum {
-	PACKED = 0x100 // OR the format, see CCV_NNC_QX_8I_ROWWISE_Q4_K.
+	PACKED = 0x1000 // OR the format, see CCV_NNC_QX_8I_ROWWISE_Q4_K.
 };
 
 static ccv_nnc_stream_context_t* _stream_new(const int device_id)
@@ -149,9 +149,10 @@ static long _index_select(const int device_id, ccv_nnc_stream_context_t* const s
 TEST_CASE("index select from tables of every format, with indices that are out of range")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_INDEX_SELECT_FORWARD, PARITY_BACKEND));
-	const int formats[] = { 0, PARITY_8I_ROWWISE, 4, 5, 6, 7, 8, PACKED | CCV_NNC_QX_8I_ROWWISE_Q2_K, PACKED | CCV_NNC_QX_8I_ROWWISE_Q3_K, PACKED | CCV_NNC_QX_8I_ROWWISE_Q4_K, PACKED | CCV_NNC_QX_8I_ROWWISE_Q5_K, PACKED | CCV_NNC_QX_8I_ROWWISE_Q6_K };
+	const int formats[] = { 0, PARITY_8I_ROWWISE, 4, 5, 6, 7, 8, PACKED | CCV_NNC_QX_8I_ROWWISE_Q2_K, PACKED | CCV_NNC_QX_8I_ROWWISE_Q3_K, PACKED | CCV_NNC_QX_8I_ROWWISE_Q4_K, PACKED | CCV_NNC_QX_8I_ROWWISE_Q5_K, PACKED | CCV_NNC_QX_8I_ROWWISE_Q6_K,
+		PACKED | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 | CCV_NNC_QX_8I_ROWWISE_Q2_K, PACKED | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 | CCV_NNC_QX_8I_ROWWISE_Q3_K, PACKED | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 | CCV_NNC_QX_8I_ROWWISE_Q4_K, PACKED | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 | CCV_NNC_QX_8I_ROWWISE_Q5_K, PACKED | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 | CCV_NNC_QX_8I_ROWWISE_Q6_K };
 	const int datatypes[] = { CCV_32F, CCV_16F, CCV_16BF, CCV_32S };
-	const int shapes[][3] = { { 47, 256, 23 }, { 37, 131, 19 }, { 33, 7, 100 }, { 65, 1, 300 }, { 1500, 0, 700 }, { 1, 40, 4 }, { 200, 1032, 1 } }; // Rows, columns, count.
+	const int shapes[][3] = { { 47, 256, 23 }, { 37, 131, 19 }, { 33, 7, 100 }, { 65, 1, 300 }, { 1500, 0, 700 }, { 1, 40, 4 }, { 200, 1032, 1 }, { 19, 1280, 37 } }; // Rows, columns, count.
 	int device_id, i, j, k, l;
 	for (device_id = 0; device_id < ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU); device_id++)
 	{
@@ -160,6 +161,8 @@ TEST_CASE("index select from tables of every format, with indices that are out o
 			for (j = 0; j < 4; j++)
 				for (k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++)
 				{
+					if (formats[i] > 0 && (formats[i] & PACKED) && (formats[i] & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && shapes[k][1] % 256 != 0)
+						continue; // These always have rows of a multiple of 256.
 					if ((formats[i] && datatypes[j] == CCV_32S) || (shapes[k][1] == 0 && (formats[i] < 0 || (formats[i] & PACKED)))) // One dimension has no rows.
 						continue;
 					for (l = 0; l < 8; l++)
@@ -218,7 +221,7 @@ TEST_CASE("index select returns invalid for what it doesn't support")
 	ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 4, 512), 0);
 	ccv_nnc_tensor_t* const b_wrong = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 4, 512), 0);
 	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 16, 512), 0);
-	const int formats[] = { CCV_NNC_QX_8I_ROWWISE_IQ2_S, CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_TMCQ_N16, CCV_NNC_QX_8I_ROWWISE_Q5_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 };
+	const int formats[] = { CCV_NNC_QX_8I_ROWWISE_IQ2_S, CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_TMCQ_N16, CCV_NNC_QX_8I_ROWWISE_IQ2_S | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, CCV_NNC_QX_8I_ROWWISE_NVFP4 | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 };
 	int i;
 	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
 	{

@@ -899,6 +899,7 @@ TEST_CASE("data transfer rejects quantized tensors with another layout")
 	const ccv_nnc_tensor_param_t params[][2] = {
 		{ ccv_nnc_tensor_palettize(dense, 8, 1024), ccv_nnc_tensor_palettize(dense, 8, 8192) },
 		{ ccv_nnc_tensor_8i_rowwise_x(dense, CCV_NNC_QX_8I_ROWWISE_Q4_K), ccv_nnc_tensor_8i_rowwise_x(dense, CCV_NNC_QX_8I_ROWWISE_Q2_K) },
+		{ ccv_nnc_tensor_8i_rowwise_x(dense, CCV_NNC_QX_8I_ROWWISE_Q4_K), ccv_nnc_tensor_8i_rowwise_x(dense, CCV_NNC_QX_8I_ROWWISE_Q4_K | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) },
 		{ ccv_nnc_tensor_8i_rowwise(dense), ccv_nnc_tensor_8i_rowwise(GPU_TENSOR_NHWC(000, 16F, 1024, 64)) },
 	};
 	int i;

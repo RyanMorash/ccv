@@ -46,6 +46,23 @@ Tests
 
 ``sycl.runtime.tests`` fills the memory of the GPU, run it when nothing else uses it. A kernel that reads or writes out of bounds resets the GPU for every process.
 
+Quantized Weights
+-----------------
+
+===========================================  ==========================================================================
+Format                                       Commands
+===========================================  ==========================================================================
+Palettes of 4 to 8 bits, 8 bits by row       All that take weights: matrix multiplication, segmented matrix
+(``CCV_NNC_QX_8I_ROWWISE``)                  multiplication, convolution, attention and index select
+``CCV_NNC_QX_8I_ROWWISE_Q2_K`` to            The same, with and without ``CCV_NNC_QX_8I_ROWWISE_HADAMARD_256``
+``CCV_NNC_QX_8I_ROWWISE_Q6_K``
+Anything else: IQ, NVFP4, MXFP4, TMCQ, FTQ   None, these are refused. The codecs that CUDA has in addition are not there
+===========================================  ==========================================================================
+
+With ``CCV_NNC_QX_8I_ROWWISE_HADAMARD_256`` (such as the 4-bit S versions of the models for Draw Things), the codes are the ones of the weights times a rotation R, in blocks of 256 columns. R is its own inverse. Matrix multiplications with transposed weights rotate the activations and multiply the codes as they are stored, since a W\ :sup:`T` = (a R) (W R)\ :sup:`T`. That takes as long as without the rotation if the activations are quantized to 8 bits as well, and 6 to 13% longer if not, or up to 50% if there are far fewer output than input channels. The other commands, and other layouts of the weights, rotate the weights back when they unpack them.
+
+If the activations are not quantized (fewer than 1024 rows, fewer than 1536 channels, FP32, or ``CCV_SYCL_GEMM_INT8_ACTIVATIONS=0``), the rotated ones have the data type of the activations. In FP16 this needs headroom: a block of 256 activations with a norm (the square root of the sum of squares) above 65504 can overflow, although each of them is finite and the result would be, too. The output is Inf or NaN then. The CUDA backend also rotates in the data type of the activations where it multiplies the codes. For comparison, the largest norm in Krea 2 Turbo is about 1500. BF16 and FP32 don't have this limit.
+
 Memory
 ------
 
@@ -73,7 +90,8 @@ Variable                               Default    What it does
 ``CCV_SYCL_WEIGHT_CACHE_MEMORY_MB``    unset      GPU memory for weights that are prepared for a command. Unset: a third of the
                                                   GPU, 0: none
 ``CCV_SYCL_GEMM_INT8_ACTIVATIONS``     unset      Large multiplications with 8-bit weights use 8-bit activations. Unset: not
-                                                  if there are fewer output than input channels, 0: never, 1: always
+                                                  if there are fewer output than input channels, unless the weights are
+                                                  rotated (``CCV_NNC_QX_8I_ROWWISE_HADAMARD_256``), 0: never, 1: always
 ``CCV_SYCL_ABORT_ON_FAILURE``          0          1 aborts at the first command that fails
 ``CCV_SYCL_EXIT_ON_DEVICE_LOST``       1          0 keeps the process running with errors when a GPU is lost, otherwise it
                                                   exits with status 75

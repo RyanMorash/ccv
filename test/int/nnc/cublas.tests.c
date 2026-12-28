@@ -490,7 +490,12 @@ static double _cublas_scaled_gemm_max_rel_diff(const int datatype, const int for
 		// A W^T = (A R) Wq^T. The row-wise int8 path rotates the activations. The dequantizing fallback does so
 		// only for the IQ codecs with few activation rows, and otherwise undoes the rotation in the weights.
 		const int codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
+#ifdef HAVE_SYCL
+		const int rotate_a = 1; // oneDNN multiplies the codes as they are stored, also without the row-wise int8 path.
+		(void)codec;
+#else
 		const int rotate_a = fast_path || (codec >= CCV_NNC_QX_8I_ROWWISE_IQ2_S && codec <= CCV_NNC_QX_8I_ROWWISE_IQ2_XXS && (size_t)rows * 8 <= n);
+#endif
 		if (rotate_a)
 			_cublas_scaled_gemm_hadamard_256(datatype, a_f, (size_t)rows * k);
 		else
@@ -606,11 +611,13 @@ TEST_CASE("cublas forward gemm with row-wise-x int8 weights matches CPU across c
 		CCV_NNC_QX_8I_ROWWISE_Q4_K,
 		CCV_NNC_QX_8I_ROWWISE_Q3_K,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K,
+#ifndef HAVE_SYCL // It doesn't have the codecs with a codebook.
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XS,
 		CCV_NNC_QX_8I_ROWWISE_IQ3_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS,
+#endif
 	};
 	const int datatypes[] = { CCV_32F, CCV_16F, CCV_16BF };
 	const double tolerances[] = { 1e-4, 1e-3, 5e-3 };
@@ -647,11 +654,13 @@ TEST_CASE("gemm no transpose with packed row-wise int8-x weights in all formats"
 		CCV_NNC_QX_8I_ROWWISE_Q4_K,
 		CCV_NNC_QX_8I_ROWWISE_Q3_K,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K,
+#ifndef HAVE_SYCL // It doesn't have the codecs with a codebook.
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XS,
 		CCV_NNC_QX_8I_ROWWISE_IQ3_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS,
+#endif
 	};
 	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, m, k), 0);
 	ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, k, n), 0);
@@ -697,6 +706,13 @@ TEST_CASE("gemm no transpose with packed row-wise int8-x weights in all formats"
 	ccv_nnc_tensor_free(b);
 	ccv_nnc_tensor_free(a);
 }
+
+#ifdef HAVE_SYCL
+// The SYCL backend doesn't have the codecs with a codebook, and it can rotate the activations for any other.
+#define H256_CODEC CCV_NNC_QX_8I_ROWWISE_Q2_K
+#else
+#define H256_CODEC CCV_NNC_QX_8I_ROWWISE_IQ2_XXS
+#endif
 
 static void _ccv_nnc_h256_fill(const int datatype, void* const data, const size_t count, dsfmt_t* const dsfmt)
 {
@@ -748,6 +764,10 @@ TEST_CASE("H256 row-wise int8-x dequantization matches CPU across codecs and pre
 			{
 				if (shape == 2 && (d != 0 || codec != CCV_NNC_QX_8I_ROWWISE_Q6_K))
 					continue;
+#ifdef HAVE_SYCL
+				if (codec >= CCV_NNC_QX_8I_ROWWISE_IQ2_S && codec <= CCV_NNC_QX_8I_ROWWISE_IQ2_XXS)
+					continue; // It doesn't have the codecs with a codebook.
+#endif
 				const int format = codec | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
 				const size_t count = (size_t)rows[shape] * cols[shape];
 				ccv_nnc_tensor_param_t host_params = CPU_TENSOR_NHWC(32F, rows[shape], cols[shape]);
@@ -794,8 +814,10 @@ TEST_CASE("gemm with H256 row-wise int8-x weights matches CPU on logical weights
 		CCV_NNC_QX_8I_ROWWISE_Q6_K,
 		CCV_NNC_QX_8I_ROWWISE_Q4_K,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K,
+#ifndef HAVE_SYCL // It doesn't have the codecs with a codebook.
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS,
+#endif
 	};
 	dsfmt_t dsfmt;
 	dsfmt_init_gen_rand(&dsfmt, 257);
@@ -889,7 +911,7 @@ TEST_CASE("gemm with very tall H256 row-wise int8-x weights rotates activations 
 	const int k = 256;
 	const int n = 65536;
 	const int block_rows = 256;
-	const int format = CCV_NNC_QX_8I_ROWWISE_IQ2_XXS | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
+	const int format = H256_CODEC | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
 	dsfmt_t dsfmt;
 	dsfmt_init_gen_rand(&dsfmt, 258);
 	ccv_nnc_tensor_t* const w = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, block_rows, k), 0);
@@ -899,10 +921,10 @@ TEST_CASE("gemm with very tall H256 row-wise int8-x weights rotates activations 
 	REQUIRE_EQ(qs_size, ccv_nnc_tensor_data_size_without_padding(qs->info), "H256 quantization size should match");
 	const ccv_nnc_tensor_param_t q_params = ccv_nnc_tensor_8i_rowwise_x(CPU_TENSOR_NHWC(32F, n, k), format);
 	ccv_nnc_tensor_t* const qw = ccv_nnc_tensor_new(0, q_params, 0);
-	const size_t row_bytes = 64;
+	const size_t row_bytes = ccv_nnc_8i_rowwise_x_payload_bits(format, 1, k) / 8;
 	const size_t qs_scale_offset = ((size_t)block_rows * row_bytes + 127) & ~(size_t)127;
 	const size_t qw_scale_offset = ((size_t)n * row_bytes + 127) & ~(size_t)127;
-	REQUIRE_EQ(qw_scale_offset + sizeof(float) * n, ccv_nnc_tensor_data_size_without_padding(q_params), "IQ2_XXS rows should be 64 bytes");
+	REQUIRE_EQ(qw_scale_offset + sizeof(float) * n, ccv_nnc_tensor_data_size_without_padding(q_params), "rows should be a multiple of 8 bits");
 	int i;
 	for (i = 0; i < n; i++)
 	{
@@ -948,7 +970,7 @@ TEST_CASE("gemm with H256 row-wise int8-x weights handles an unaligned activatio
 	const int k = 256;
 	const int n = 16;
 	const int datatypes[] = {CCV_32F, CCV_16F};
-	const int format = CCV_NNC_QX_8I_ROWWISE_IQ2_XXS | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
+	const int format = H256_CODEC | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
 	dsfmt_t dsfmt;
 	dsfmt_init_gen_rand(&dsfmt, 259);
 	int d;
@@ -1024,7 +1046,7 @@ TEST_CASE("gemm with H256 row-wise IQ int8-x weights matches CPU on every GPU")
 	const int m = 64;
 	const int n = 63;
 	const int k = 512;
-	const int format = CCV_NNC_QX_8I_ROWWISE_IQ2_XXS | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
+	const int format = H256_CODEC | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
 	dsfmt_t dsfmt;
 	dsfmt_init_gen_rand(&dsfmt, 260);
 	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, m, k), 0);
@@ -5629,11 +5651,13 @@ TEST_CASE("segmented gemm with packed row-wise int8-x weights in all formats")
 		CCV_NNC_QX_8I_ROWWISE_Q4_K,
 		CCV_NNC_QX_8I_ROWWISE_Q3_K,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K,
+#ifndef HAVE_SYCL // It doesn't have the codecs with a codebook.
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XS,
 		CCV_NNC_QX_8I_ROWWISE_IQ3_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS,
+#endif
 	};
 	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, rows, k), 0);
 	ccv_nnc_tensor_t* const indices = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, segments), 0);
