@@ -52,6 +52,7 @@ Memory
 An allocation is refused rather than paged to system memory, that is around 70 times slower. What decides is how much memory the driver says is free, which includes what other processes use, plus what ccv keeps for itself:
 
 * Allocating and freeing a block takes the driver 0.1 to 0.3 ms, and one image makes thousands of these. ``cufree`` waits until no kernel uses the block any more, then puts it into a pool, and ``cumalloc`` takes it from there for about the same size. The pool counts as free memory everywhere, goes back to the driver before an allocation is refused, has at most an eighth of the GPU, and takes nothing while less than an eighth of the GPU is free. A block that nobody took for 10 seconds goes back as well. For other processes the pool is memory in use.
+* Some weights have to be prepared before a command can use them: palettes and the packed 8-bit formats are decoded, and convolutions want the layout of oneDNN. The result stays on the GPU, up to a third of it, such that the next step doesn't do this again. It counts as free memory, goes away before an allocation is refused, or after 30 seconds without use, and whatever writes to the weights makes it invalid. For other processes this is memory in use, too.
 * The driver has a cache of its own, but only if the process sees a single GPU. It keeps up to 8% of the memory for 10 seconds after it was freed, says that it is in use, and has no call to get it back. ccv turns it off when the program starts, with ``NEOReadDebugKeys=1`` and ``ExperimentalEnableDeviceAllocationCache=0``, unless these variables are set already. If the driver keeps memory nevertheless, an allocation that needs it waits for it.
 
 ``ZE_AFFINITY_MASK`` chooses the GPUs that a process can see: with ``0``, there is only the first one, and with ``1`` only the second one, which then is GPU 0. A process that can see a GPU has a few MiB on it, also if it doesn't use it. Other than that, the mask changes neither speed nor memory: requests take the same time within 1%, and need the same memory within 1%. This was different before there was the pool: with one visible GPU, the cache of the driver made requests 2 to 10% faster, and they needed 0.5 to 1.5 GiB more.
@@ -69,6 +70,8 @@ Variable                               Default    What it does
 ``CCV_SYCL_OFFLOAD_MEMORY_MB``         1024       GPU memory for copies of the weights in system memory
 ``CCV_SYCL_POOL_MEMORY_MB``            unset      GPU memory that is kept after it was freed, for the next allocations. Unset:
                                                   an eighth of the GPU, 0: none
+``CCV_SYCL_WEIGHT_CACHE_MEMORY_MB``    unset      GPU memory for weights that are prepared for a command. Unset: a third of the
+                                                  GPU, 0: none
 ``CCV_SYCL_GEMM_INT8_ACTIVATIONS``     unset      Large multiplications with 8-bit weights use 8-bit activations. Unset: not
                                                   if there are fewer output than input channels, 0: never, 1: always
 ``CCV_SYCL_ABORT_ON_FAILURE``          0          1 aborts at the first command that fails
@@ -77,4 +80,3 @@ Variable                               Default    What it does
 ``ZE_AFFINITY_MASK``                   unset      Of the driver: the GPUs this process can see, for example ``0`` or ``1``.
                                                   Unset: all of them
 =====================================  =========  =======================================================================
-

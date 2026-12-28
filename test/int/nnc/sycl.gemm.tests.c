@@ -4,6 +4,9 @@
 #include <ccv.h>
 #include <nnc/ccv_nnc.h>
 #include <nnc/ccv_nnc_easy.h>
+#include <nnc/gpu/ccv_nnc_compat.h>
+#include <pthread.h>
+#include <unistd.h>
 #include "nnc_parity.h"
 
 // GEMM and SEGMENTED_GEMM.
@@ -612,6 +615,380 @@ TEST_CASE("gemm refuses shapes that don't match")
 	ccv_nnc_tensor_free(a);
 	ccv_nnc_tensor_free(w);
 	ccv_nnc_tensor_free(b);
+}
+
+// MARK - Weights that are kept
+
+// The backend keeps what it prepared of the weights (see "Weight Cache" in ccv_nnc_compat_sycl.cpp), from the second command on that uses
+// them. Nobody tells it when they change. Whatever was done to the weights, commands have to use what is there now.
+void ccv_nnc_sycl_weight_cache_info(const int device_id, size_t* const size, size_t* const hit_count, size_t* const new_count);
+
+static ccv_nnc_tensor_t* _quantized_weights(const int is_palette, const int format, const int n, const int k, const uint32_t seed)
+{
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, seed);
+	ccv_nnc_tensor_t* const w = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, n, k), CCV_16F, 0.1);
+	const size_t count = ccv_nnc_tensor_count(w->info);
+	ccv_nnc_tensor_t* q;
+	if (is_palette)
+	{
+		q = ccv_nnc_tensor_new(0, ccv_nnc_tensor_palettize(w->info, format, 1280), 0);
+		const size_t size = ccv_nnc_tensor_data_size_without_padding(q->info);
+		const size_t written = ccv_nnc_palettize(w->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, count, format, 1280, q->data.u8, size);
+		assert(written == size);
+		(void)written;
+	} else {
+		float* const values = (float*)ccmalloc(sizeof(float) * count);
+		q = _quantize(w, format, values);
+		ccfree(values);
+	}
+	ccv_nnc_tensor_free(w);
+	return q;
+}
+
+enum {
+	WRITE_CUMEMCPY,
+	WRITE_CUMEMCPY_PART,
+	WRITE_FROM_CPU,
+	WRITE_FROM_GPU,
+	WRITE_WITHOUT_STREAM,
+	WRITE_ON_OTHER_STREAM,
+	WRITE_FROM_OTHER_GPU,
+	WRITE_FILE,
+	WRITE_NEW_TENSOR,
+	WRITE_COUNT
+};
+
+static void _run_gemm(ccv_nnc_tensor_t* const a, ccv_nnc_tensor_t* const w, ccv_nnc_tensor_t* const b, ccv_nnc_stream_context_t* const stream, int* const failed)
+{
+	*failed += ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(a, w), TENSOR_LIST(b), stream) != CCV_NNC_EXEC_SUCCESS;
+}
+
+static int _is_different(const ccv_nnc_tensor_t* const b, const ccv_nnc_tensor_t* const expected)
+{
+	ccv_nnc_tensor_t* const h = ccv_nnc_tensor_new(0, expected->info, 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)b), TENSOR_LIST(h), 0);
+	const int is_different = memcmp(h->data.u8, expected->data.u8, ccv_nnc_tensor_data_size_without_padding(expected->info)) != 0;
+	ccv_nnc_tensor_free(h);
+	return is_different;
+}
+
+// What the weights give when nothing can be kept, because they are new and only used once.
+static ccv_nnc_tensor_t* _expected_gemm(ccv_nnc_tensor_t* const a, ccv_nnc_tensor_t* const hw, const int device_id, int* const failed)
+{
+	ccv_nnc_tensor_t* const w = _to_gpu(hw, device_id);
+	ccv_nnc_tensor_param_t params = CPU_TENSOR_NHWC(16F, a->info.dim[0], hw->info.dim[0]);
+	ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, _gpu_params(params, device_id), 0);
+	ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, params, 0);
+	_run_gemm(a, w, b, 0, failed);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(b), TENSOR_LIST(expected), 0);
+	ccv_nnc_tensor_free(w);
+	ccv_nnc_tensor_free(b);
+	return expected;
+}
+
+TEST_CASE("gemm with quantized weights that change")
+{
+	static const struct {
+		int is_palette, format;
+	} formats[] = { { 1, 4 }, { 1, 5 }, { 1, 6 }, { 1, 8 }, { 0, CCV_NNC_QX_8I_ROWWISE_Q4_K }, { 0, CCV_NNC_QX_8I_ROWWISE_Q6_K } };
+	enum { M = 300, N = 512, K = 1024, RUNS = 3 };
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	int f, i, j, k, round;
+	for (i = 0; i < device_count; i++)
+	{
+		int type = CCV_STREAM_CONTEXT_GPU;
+		CCV_STREAM_SET_DEVICE_ID(type, i);
+		ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(type);
+		ccv_nnc_stream_context_t* const other_stream = ccv_nnc_stream_context_new(type);
+		ccv_nnc_stream_signal_t* const signal = ccv_nnc_stream_signal_new(type);
+		dsfmt_t dsfmt;
+		dsfmt_init_gen_rand(&dsfmt, 1);
+		ccv_nnc_tensor_t* const ha = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, M, K), CCV_16F, 2);
+		ccv_nnc_tensor_t* const a = _to_gpu(ha, i);
+		ccv_nnc_tensor_t* b[RUNS];
+		for (k = 0; k < RUNS; k++)
+			b[k] = ccv_nnc_tensor_new(0, _gpu_params(CPU_TENSOR_NHWC(16F, M, N), i), 0);
+		size_t size, hit_count, new_count, last_hit_count;
+		ccv_nnc_sycl_weight_cache_info(i, &size, &last_hit_count, &new_count);
+		int reused = 0;
+		for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
+		{
+			// The last one has the first half of 0, and the second half of 1.
+			ccv_nnc_tensor_t* hw[3];
+			for (j = 0; j < 3; j++)
+				hw[j] = _quantized_weights(formats[f].is_palette, formats[f].format, N, K, 10 * f + j);
+			const size_t w_size = ccv_nnc_tensor_data_size_without_padding(hw[0]->info);
+			const size_t half = w_size / 2;
+			memcpy(hw[2]->data.u8, hw[0]->data.u8, half);
+			memcpy(hw[2]->data.u8 + half, hw[1]->data.u8 + half, w_size - half);
+			int failed = 0, wrong = 0;
+			ccv_nnc_tensor_t* expected[3];
+			ccv_nnc_tensor_t* gw[3];
+			ccv_nnc_tensor_t* other[3] = {};
+			for (j = 0; j < 3; j++)
+			{
+				expected[j] = _expected_gemm(a, hw[j], i, &failed);
+				gw[j] = _to_gpu(hw[j], i);
+				if (device_count > 1)
+					other[j] = _to_gpu(hw[j], (i + 1) % device_count);
+			}
+			REQUIRE_EQ(failed, 0, "format %d should run on GPU %d", formats[f].format, i);
+			for (j = 0; j < 2; j++)
+				REQUIRE(memcmp(expected[j]->data.u8, expected[2]->data.u8, ccv_nnc_tensor_data_size_without_padding(expected[j]->info)) != 0, "other weights should give another result");
+			char path[] = "/tmp/sycl.gemm.tests.XXXXXX";
+			const int fd = mkstemp(path);
+			REQUIRE(fd >= 0, "should be able to create a file");
+			unlink(path);
+			for (j = 0; j < 3; j++)
+				REQUIRE_EQ(pwrite(fd, hw[j]->data.u8, w_size, j * w_size), w_size, "should be able to write the file");
+			ccv_nnc_tensor_t* w = _to_gpu(hw[0], i);
+			for (k = 0; k < RUNS; k++)
+				_run_gemm(a, w, b[k], stream, &failed);
+			ccv_nnc_stream_context_wait(stream);
+			for (k = 0; k < RUNS; k++)
+				wrong += _is_different(b[k], expected[0]);
+			REQUIRE(failed == 0 && wrong == 0, "%d of %d results of format %d should be right on GPU %d before the weights change", RUNS - wrong, RUNS, formats[f].format, i);
+			int now = 0;
+			for (round = 0; round < 3 * WRITE_COUNT; round++)
+			{
+				const int write = round % WRITE_COUNT;
+				int next = (now + 1) % 2;
+				switch (write)
+				{
+					case WRITE_CUMEMCPY:
+						cumemcpy(w->data.u8, w->info.type, hw[next]->data.u8, CCV_TENSOR_CPU_MEMORY, w_size);
+						break;
+					case WRITE_CUMEMCPY_PART:
+						cumemcpy(w->data.u8, w->info.type, hw[0]->data.u8, CCV_TENSOR_CPU_MEMORY, w_size);
+						_run_gemm(a, w, b[0], stream, &failed);
+						_run_gemm(a, w, b[0], stream, &failed);
+						cumemcpy(w->data.u8 + half, w->info.type, hw[1]->data.u8 + half, CCV_TENSOR_CPU_MEMORY, w_size - half);
+						next = 2;
+						break;
+					case WRITE_FROM_CPU:
+						ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hw[next]), TENSOR_LIST(w), stream);
+						break;
+					case WRITE_FROM_GPU:
+						ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gw[next]), TENSOR_LIST(w), stream);
+						break;
+					case WRITE_WITHOUT_STREAM:
+						ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gw[next]), TENSOR_LIST(w), 0);
+						break;
+					case WRITE_ON_OTHER_STREAM:
+						ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gw[next]), TENSOR_LIST(w), other_stream);
+						ccv_nnc_stream_context_emit_signal(other_stream, signal);
+						ccv_nnc_stream_context_wait_signal(stream, signal);
+						break;
+					case WRITE_FROM_OTHER_GPU:
+						ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(other[next] ? other[next] : gw[next]), TENSOR_LIST(w), 0);
+						break;
+					case WRITE_FILE:
+						cufileread(fd, next * w_size, w->data.u8, w_size);
+						break;
+					case WRITE_NEW_TENSOR: {
+						const uint8_t* const old = w->data.u8;
+						ccv_nnc_tensor_free(w);
+						w = _to_gpu(hw[next], i);
+						reused += w->data.u8 == old;
+						break;
+					}
+				}
+				for (k = 0; k < RUNS; k++)
+					_run_gemm(a, w, b[k], stream, &failed); // The first time these are new, then they are kept, then used again.
+				ccv_nnc_stream_context_wait(stream);
+				for (k = 0; k < RUNS; k++)
+					{ REQUIRE(!_is_different(b[k], expected[next]), "run %d after write %d in round %d should use the new weights, format %d on GPU %d", k, write, round, formats[f].format, i); }
+				now = next == 2 ? 0 : next;
+			}
+			REQUIRE_EQ(failed, 0, "all commands should run");
+			close(fd);
+			ccv_nnc_tensor_free(w);
+			for (j = 0; j < 3; j++)
+			{
+				ccv_nnc_tensor_free(hw[j]);
+				ccv_nnc_tensor_free(gw[j]);
+				ccv_nnc_tensor_free(expected[j]);
+				if (other[j])
+					ccv_nnc_tensor_free(other[j]);
+			}
+		}
+		REQUIRE(reused > 0, "one of the new weights should have the address of the old ones, otherwise this doesn't test it");
+		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &new_count);
+		if (!getenv("CCV_SYCL_WEIGHT_CACHE_MEMORY_MB"))
+			{ REQUIRE(hit_count - last_hit_count >= WRITE_COUNT, "weights should be kept, otherwise this doesn't test it, there were %d", (int)(hit_count - last_hit_count)); }
+		ccv_nnc_stream_signal_free(signal);
+		ccv_nnc_stream_context_free(other_stream);
+		ccv_nnc_stream_context_free(stream);
+		for (k = 0; k < RUNS; k++)
+			ccv_nnc_tensor_free(b[k]);
+		ccv_nnc_tensor_free(ha);
+		ccv_nnc_tensor_free(a);
+	}
+}
+
+TEST_CASE("gemm with quantized weights that are offloaded, and change")
+{
+	enum { M = 300, N = 2048, K = 1024, RUNS = 3 }; // Weights below 1 MiB are never offloaded.
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	int i, j, k, round;
+	for (i = 0; i < device_count; i++)
+	{
+		int type = CCV_STREAM_CONTEXT_GPU;
+		CCV_STREAM_SET_DEVICE_ID(type, i);
+		ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(type);
+		dsfmt_t dsfmt;
+		dsfmt_init_gen_rand(&dsfmt, 1);
+		ccv_nnc_tensor_t* const ha = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, M, K), CCV_16F, 2);
+		ccv_nnc_tensor_t* const a = _to_gpu(ha, i);
+		ccv_nnc_tensor_t* b[RUNS];
+		for (k = 0; k < RUNS; k++)
+			b[k] = ccv_nnc_tensor_new(0, _gpu_params(CPU_TENSOR_NHWC(16F, M, N), i), 0);
+		int failed = 0;
+		ccv_nnc_tensor_t* hw[3];
+		ccv_nnc_tensor_t* expected[3];
+		for (j = 0; j < 3; j++)
+		{
+			hw[j] = _quantized_weights(1, 6, N, K, j);
+			expected[j] = _expected_gemm(a, hw[j], i, &failed);
+		}
+		const size_t w_size = ccv_nnc_tensor_data_size_without_padding(hw[0]->info);
+		size_t size, hit_count, new_count, last_new_count;
+		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &last_new_count);
+		// These are in system memory. What commands read is a copy on the GPU, and its place is used again and again.
+		for (round = 0; round < 6; round++)
+		{
+			char path[] = "/tmp/sycl.gemm.tests.XXXXXX";
+			const int fd = mkstemp(path);
+			REQUIRE(fd >= 0, "should be able to create a file");
+			const ssize_t written = write(fd, hw[round % 3]->data.u8, w_size);
+			close(fd);
+			ccv_nnc_tensor_t* const w = written == w_size ? ccv_nnc_tensor_new_from_file(_gpu_params(hw[0]->info, i), path, 0, CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND) : 0;
+			unlink(path);
+			REQUIRE(w && w->data.u8, "there should be system memory for this");
+			for (j = 0; j < 3; j++)
+			{
+				const int now = (round + j) % 3;
+				if (j == 1)
+					cumemcpy(w->data.u8, w->info.type, hw[now]->data.u8, CCV_TENSOR_CPU_MEMORY, w_size);
+				else if (j == 2)
+					ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hw[now]), TENSOR_LIST(w), stream);
+				for (k = 0; k < RUNS; k++)
+					_run_gemm(a, w, b[k], stream, &failed);
+				ccv_nnc_stream_context_wait(stream);
+				for (k = 0; k < RUNS; k++)
+					{ REQUIRE(!_is_different(b[k], expected[now]), "run %d after write %d in round %d should use the new weights on GPU %d", k, j, round, i); }
+			}
+			ccv_nnc_tensor_free(w);
+		}
+		REQUIRE_EQ(failed, 0, "all commands should run");
+		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &new_count);
+		REQUIRE_EQ((int)(new_count - last_new_count), 0, "should not keep a second copy of what is offloaded");
+		ccv_nnc_stream_context_free(stream);
+		for (j = 0; j < 3; j++)
+		{
+			ccv_nnc_tensor_free(hw[j]);
+			ccv_nnc_tensor_free(expected[j]);
+		}
+		for (k = 0; k < RUNS; k++)
+			ccv_nnc_tensor_free(b[k]);
+		ccv_nnc_tensor_free(ha);
+		ccv_nnc_tensor_free(a);
+	}
+}
+
+typedef struct {
+	int device;
+	ccv_nnc_tensor_t* a;
+	ccv_nnc_tensor_t* w;
+	ccv_nnc_tensor_t* own; // Weights that only this thread uses, it frees them all the time.
+	const ccv_nnc_tensor_t* expected;
+	const ccv_nnc_tensor_t* expected_own;
+	int failed;
+	int wrong;
+} gemm_worker_t;
+
+static void* _gemm_worker(void* const context)
+{
+	gemm_worker_t* const worker = (gemm_worker_t*)context;
+	int type = CCV_STREAM_CONTEXT_GPU;
+	CCV_STREAM_SET_DEVICE_ID(type, worker->device);
+	ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(type);
+	const ccv_nnc_tensor_param_t params = _gpu_params(worker->expected->info, worker->device);
+	int i, j;
+	for (i = 0; i < 12; i++)
+	{
+		ccv_nnc_tensor_t* const own = _to_gpu(worker->own, worker->device);
+		ccv_nnc_tensor_t* b[4];
+		for (j = 0; j < 4; j++)
+		{
+			b[j] = ccv_nnc_tensor_new(0, params, 0);
+			_run_gemm(worker->a, j < 2 ? worker->w : own, b[j], stream, &worker->failed);
+		}
+		if (i % 2)
+			ccv_nnc_stream_context_wait(stream);
+		ccv_nnc_tensor_free(own); // While the stream may still use it.
+		ccv_nnc_stream_context_wait(stream);
+		for (j = 0; j < 4; j++)
+		{
+			worker->wrong += _is_different(b[j], j < 2 ? worker->expected : worker->expected_own);
+			ccv_nnc_tensor_free(b[j]);
+		}
+	}
+	ccv_nnc_stream_context_free(stream);
+	return 0;
+}
+
+TEST_CASE("threads that share quantized weights, and free their own")
+{
+	enum { THREADS = 4, M = 64, N = 1024, K = 1024 };
+	GUARD_ELSE_RETURN(ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU) > 0);
+	int i, round, failed = 0;
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, 1);
+	ccv_nnc_tensor_t* const ha = _random_tensor(&dsfmt, CPU_TENSOR_NHWC(32F, M, K), CCV_16F, 2);
+	ccv_nnc_tensor_t* const a = _to_gpu(ha, 0);
+	ccv_nnc_tensor_t* hw[2 + THREADS];
+	ccv_nnc_tensor_t* expected[2 + THREADS];
+	for (i = 0; i < 2 + THREADS; i++)
+	{
+		hw[i] = _quantized_weights(1, 6, N, K, i);
+		expected[i] = _expected_gemm(a, hw[i], 0, &failed);
+	}
+	ccv_nnc_tensor_t* const w = _to_gpu(hw[0], 0);
+	for (round = 0; round < 4; round++)
+	{
+		if (round > 0)
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hw[round % 2]), TENSOR_LIST(w), 0);
+		gemm_worker_t workers[THREADS] = {};
+		pthread_t threads[THREADS];
+		for (i = 0; i < THREADS; i++)
+		{
+			workers[i] = (gemm_worker_t){
+				.a = a,
+				.w = w,
+				.own = hw[2 + i],
+				.expected = expected[round % 2],
+				.expected_own = expected[2 + i]
+			};
+			pthread_create(threads + i, 0, _gemm_worker, workers + i);
+		}
+		for (i = 0; i < THREADS; i++)
+			pthread_join(threads[i], 0);
+		for (i = 0; i < THREADS; i++)
+			{ REQUIRE(workers[i].failed == 0 && workers[i].wrong == 0, "thread %d should have the right results in round %d, %d are wrong", i, round, workers[i].wrong); }
+	}
+	REQUIRE_EQ(failed, 0, "all commands should run");
+	for (i = 0; i < 2 + THREADS; i++)
+	{
+		ccv_nnc_tensor_free(hw[i]);
+		ccv_nnc_tensor_free(expected[i]);
+	}
+	ccv_nnc_tensor_free(w);
+	ccv_nnc_tensor_free(ha);
+	ccv_nnc_tensor_free(a);
 }
 
 #include "case_main.h"

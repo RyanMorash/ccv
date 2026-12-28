@@ -1,6 +1,8 @@
 #include "_ccv_nnc_conv_sycl.h"
 
 #ifdef HAVE_ONEDNN
+#include <vector>
+
 enum {
 	CCV_NNC_SYCL_CONV_ALIGNMENT = 64 // oneDNN requires this. If 16-bit data is not aligned to 4 bytes, it computes wrong values without an error.
 };
@@ -179,7 +181,13 @@ struct _ccv_nnc_sycl_conv_weight_t {
 	size_t dense;
 	size_t copy;
 	ccv_nnc_sycl_views_t<2> views;
-	int reserve(const ccv_nnc_tensor_view_t* const w, const int type, ccv_nnc_sycl_workspace_t* const workspace)
+	// For weights in the layout that the primitive prefers.
+	dnnl::reorder::primitive_desc reorder;
+	dnnl::memory::desc from, to;
+	size_t prepared, scratchpad;
+	ccv_nnc_sycl_weight_t weight;
+	uint8_t* cached;
+	int init(const ccv_nnc_tensor_view_t* const w, const int type)
 	{
 		tensor = w;
 		datatype = type;
@@ -203,9 +211,58 @@ struct _ccv_nnc_sycl_conv_weight_t {
 		if (!ccv_nnc_sycl_views_from_stride(nd, dim, stride, &views))
 			return 0;
 		is_copy = dense_datatype != type || !views.contiguous() || (!is_quantized && !_ccv_nnc_sycl_conv_is_aligned(w->data.u8));
-		dense = workspace->reserve(ccv_nnc_sycl_dense_workspace_size(w->info));
-		copy = workspace->reserve(is_copy ? views.count * CCV_GET_DATA_TYPE_SIZE(type) : 0);
 		return 1;
+	}
+	void reserve(ccv_nnc_sycl_workspace_t* const workspace)
+	{
+		dense = workspace->reserve(ccv_nnc_sycl_dense_workspace_size(tensor->info));
+		copy = workspace->reserve(is_copy ? views.count * CCV_GET_DATA_TYPE_SIZE(datatype) : 0);
+	}
+	// from is what data gives, to is what the primitive wants. Returns 0 if there is no way to get there.
+	int prepare(const dnnl::memory::desc& from, const dnnl::memory::desc& to, ccv_nnc_sycl_workspace_t* const workspace, ccv_nnc_stream_context_t* const stream_context)
+	{
+		this->from = from;
+		this->to = to;
+		const bool is_reorder = from != to;
+		if ((is_reorder || is_copy || CCV_GET_DATA_TYPE(tensor->info.datatype) == CCV_QX) && CCV_IS_TENSOR_CONTIGUOUS(tensor))
+		{
+			std::vector<uint8_t> layout = this->to.get_blob();
+			const std::vector<uint8_t> dense_layout = this->from.get_blob(); // The format of the tensor alone doesn't tell what is transposed or grouped.
+			layout.insert(layout.end(), dense_layout.begin(), dense_layout.end());
+			cached = weight.find(stream_context, tensor->data.u8, ccv_nnc_sycl_weight_key("layout", tensor->info, layout.data(), layout.size()), to.get_size());
+			if (cached && !weight.is_empty())
+				return 1;
+		}
+		if (is_reorder)
+		{
+			const dnnl::engine& engine = ccv_nnc_stream_context_get_dnnl_engine(stream_context);
+			reorder = dnnl::reorder::primitive_desc(engine, from, engine, to, ccv_nnc_sycl_dnnl_attr(), true);
+			if (!reorder || strstr(reorder.impl_info_str(), "ref"))
+			{
+				weight = ccv_nnc_sycl_weight_t();
+				cached = 0;
+				return 0;
+			}
+			prepared = workspace->reserve(cached ? 0 : to.get_size());
+			scratchpad = workspace->reserve(reorder.scratchpad_desc().get_size());
+		}
+		reserve(workspace);
+		return 1;
+	}
+	const uint8_t* prepared_data(sycl::queue& queue, const ccv_nnc_sycl_workspace_t& workspace, ccv_nnc_stream_context_t* const stream_context)
+	{
+		if (cached && !weight.is_empty())
+			return cached;
+		const uint8_t* const w = data(queue, workspace, stream_context);
+		if (from == to && !cached)
+			return w;
+		uint8_t* const b = cached ? cached : workspace.at<uint8_t>(prepared);
+		if (from == to)
+			queue.memcpy(b, w, to.get_size());
+		else
+			ccv_nnc_sycl_dnnl_execute<dnnl::reorder>(reorder, { { DNNL_ARG_FROM, ccv_nnc_sycl_dnnl_memory(from, w, stream_context) }, { DNNL_ARG_TO, ccv_nnc_sycl_dnnl_memory(to, b, stream_context) } }, workspace.at<uint8_t>(scratchpad), stream_context);
+		weight.set_ready(stream_context);
+		return b;
 	}
 	const uint8_t* data(sycl::queue& queue, const ccv_nnc_sycl_workspace_t& workspace, ccv_nnc_stream_context_t* const stream_context) const
 	{
@@ -378,22 +435,34 @@ static int _ccv_nnc_sycl_conv(const ccv_nnc_sycl_conv_param_t& params, const ccv
 	// Otherwise, the parts are rows of a dense tensor, and only the distance between the images or channels is larger. That works.
 	const size_t dest_offset = workspace.reserve(dest_part_size);
 	_ccv_nnc_sycl_conv_weight_t weight = {}, bias_weight = {};
-	if (!weight.reserve(w, source.datatype, &workspace))
+	if (!weight.init(w, source.datatype))
 		return CCV_NNC_EXEC_INVALID;
-	if (bias && !bias_weight.reserve(bias, ccv_nnc_sycl_dense_datatype(bias->info), &workspace))
+	if (bias && !bias_weight.init(bias, ccv_nnc_sycl_dense_datatype(bias->info)))
 		return CCV_NNC_EXEC_INVALID;
 	const dnnl::memory::desc source_desc = _ccv_nnc_sycl_conv_desc(nd, source_part);
 	const dnnl::memory::desc dest_desc = _ccv_nnc_sycl_conv_desc(nd, dest_part);
 	const dnnl::memory::desc weight_desc(weight_dim, ccv_nnc_sycl_dnnl_datatype(source.datatype), weight_stride);
 	const dnnl::memory::desc bias_desc = bias ? dnnl::memory::desc({ dest.dim[1] }, ccv_nnc_sycl_dnnl_datatype(bias_weight.datatype), dnnl::memory::format_tag::a) : dnnl::memory::desc();
-	typename P::primitive_desc pd(ccv_nnc_stream_context_get_dnnl_engine(stream_context), dnnl::prop_kind::forward_inference, ALGORITHM, source_desc, weight_desc, bias_desc, dest_desc, stride, dilation, begin, end, ccv_nnc_sycl_dnnl_attr(), true);
-	if (!ccv_nnc_sycl_dnnl_select(pd))
-		return CCV_NNC_EXEC_INVALID;
+	// With the weights as they are, the primitive brings them into the layout it prefers for each call, that can take longer than the
+	// convolution. Here they are kept. Everything other than the plain convolutions is as before, this is about the ones that take the time.
+	const bool is_any_layout = !params.transpose && groups == 1 && source.datatype != CCV_32F;
+	typename P::primitive_desc pd;
+	for (int is_any = is_any_layout; is_any >= 0; is_any--)
+	{
+		const dnnl::memory::desc desc = is_any ? dnnl::memory::desc(weight_dim, weight_desc.get_data_type(), dnnl::memory::format_tag::any) : weight_desc;
+		pd = typename P::primitive_desc(ccv_nnc_stream_context_get_dnnl_engine(stream_context), dnnl::prop_kind::forward_inference, ALGORITHM, source_desc, desc, bias_desc, dest_desc, stride, dilation, begin, end, ccv_nnc_sycl_dnnl_attr(), true);
+		if (ccv_nnc_sycl_dnnl_select(pd) && weight.prepare(weight_desc, pd.weights_desc(), &workspace, stream_context))
+			break;
+		if (!is_any)
+			return CCV_NNC_EXEC_INVALID;
+	}
+	if (bias)
+		bias_weight.reserve(&workspace);
 	const size_t scratchpad = workspace.reserve(pd.scratchpad_desc().get_size());
 	workspace.commit(stream_context);
 	sycl::queue& queue = ccv_nnc_stream_context_get_queue(stream_context);
 	std::unordered_map<int, dnnl::memory> args;
-	args.insert({ DNNL_ARG_WEIGHTS, ccv_nnc_sycl_dnnl_memory(weight_desc, weight.data(queue, workspace, stream_context), stream_context) });
+	args.insert({ DNNL_ARG_WEIGHTS, ccv_nnc_sycl_dnnl_memory(pd.weights_desc(), weight.prepared_data(queue, workspace, stream_context), stream_context) });
 	if (bias)
 		args.insert({ DNNL_ARG_BIAS, ccv_nnc_sycl_dnnl_memory(bias_desc, bias_weight.data(queue, workspace, stream_context), stream_context) });
 	if (is_source_copy)

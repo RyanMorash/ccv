@@ -416,6 +416,47 @@ TEST_CASE("a freed block is used again after the kernels that use it, and an idl
 	REQUIRE(after <= before - device_count * (int64_t)size, "should give everything back in the end, still has %d of %d MiB", (int)(after >> 20), (int)(before >> 20));
 }
 
+TEST_CASE("blocks that are larger than what was asked for don't use up the GPU")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	void* large[256];
+	void* blocks[1024];
+	int i, j, k;
+	for (i = 0; i < device_count; i++)
+	{
+		// Leave 7 GiB. ccv keeps nothing for itself if an eighth of the GPU is free, or less.
+		int large_count = 0;
+		while (large_count < 256 && (large[large_count] = cumalloc(i, 1024 * MB)))
+			++large_count;
+		REQUIRE(large_count > 1 && large_count < 256, "should run out of memory");
+		for (j = 0; j < 7 && large_count > 0; j++)
+			cufree(i, large[--large_count]);
+		int counts[2] = {};
+		for (k = 0; k < 2; k++)
+		{
+			void* const none = cumalloc(i, 1024 * 1024 * MB); // Gives back everything that is kept.
+			cufree(i, none);
+			if (k == 1) // What is kept of these would waste 2 MiB each.
+			{
+				int count = 0;
+				while (count < 200 && (blocks[count] = cumalloc(i, 18 * MB)))
+					++count;
+				for (j = 0; j < count; j++)
+					cufree(i, blocks[j]);
+			}
+			while (counts[k] < 1024 && (blocks[counts[k]] = cumalloc(i, 16 * MB)))
+				++counts[k];
+			for (j = 0; j < counts[k]; j++)
+				cufree(i, blocks[j]);
+		}
+		for (j = 0; j < large_count; j++)
+			cufree(i, large[j]);
+		REQUIRE(counts[0] > 0 && counts[0] < 1024, "should run out of memory");
+		REQUIRE((counts[0] - counts[1]) * 16 <= 128, "should get %d MiB, only got %d MiB", counts[0] * 16, counts[1] * 16);
+	}
+}
+
 extern char** environ;
 
 typedef struct {
@@ -1078,7 +1119,8 @@ TEST_CASE("many streams wait for signals behind callbacks on the other GPU")
 	for (i = 0; i < 12; i++)
 		ccv_nnc_stream_context_wait(other_streams[i]);
 	alarm(0);
-	const int count = _callback_wait(&callback, 0);
+	// Each callback has a thread of its own. It is started before the signal, but it can finish later.
+	const int count = _callback_wait(&callback, 3 * 12);
 	for (i = 0; i < 12; i++)
 	{
 		ccv_nnc_stream_context_free(streams[i]);
@@ -1086,7 +1128,7 @@ TEST_CASE("many streams wait for signals behind callbacks on the other GPU")
 		ccv_nnc_stream_signal_free(signals[i]);
 	}
 	_busy_free(busy);
-	REQUIRE_EQ(count, 3 * 12, "every callback should run before the signal after it");
+	REQUIRE_EQ(count, 3 * 12, "should get every callback");
 }
 
 TEST_CASE("a transfer without a stream waits for the work on both GPUs")
@@ -1890,6 +1932,168 @@ TEST_CASE("decode a quantized tensor by its parameters on a stream")
 	ccfree(c);
 	ccfree(g);
 	ccfree(h);
+}
+
+// MARK - Weights that are kept
+
+// What commands prepared of the weights is kept (see "Weight Cache" in ccv_nnc_compat_sycl.cpp), as long as nobody else needs the memory.
+void ccv_nnc_sycl_weight_cache_info(const int device_id, size_t* const size, size_t* const hit_count, size_t* const new_count);
+
+enum {
+	KEPT_COUNT = 16, // 28 MiB each.
+	KEPT_CHANNELS = 1280
+};
+
+typedef struct {
+	ccv_nnc_tensor_t* a;
+	ccv_nnc_tensor_t* w[KEPT_COUNT];
+	ccv_nnc_tensor_t* expected[KEPT_COUNT];
+	int device;
+	int rounds;
+	volatile int started;
+	int failed;
+	int wrong;
+} kept_t;
+
+// Uses each of the weights once, and counts the results that are not as expected. The first time, this takes them as expected.
+static void _kept_run(kept_t* const kept, ccv_nnc_stream_context_t* const stream)
+{
+	ccv_nnc_tensor_t* b[KEPT_COUNT];
+	int i;
+	for (i = 0; i < KEPT_COUNT; i++)
+	{
+		b[i] = ccv_nnc_tensor_new(0, kept->a->info, 0);
+		kept->failed += ccv_nnc_cmd_exec(CMD_CONVOLUTION_FORWARD(1, KEPT_CHANNELS, 3, 3, KEPT_CHANNELS), HINT((1, 1), (1, 1)), 0, TENSOR_LIST(kept->a, kept->w[i]), TENSOR_LIST(b[i]), stream) != CCV_NNC_EXEC_SUCCESS;
+	}
+	ccv_nnc_stream_context_wait(stream);
+	ccv_nnc_tensor_param_t params = kept->a->info;
+	params.type = CCV_TENSOR_CPU_MEMORY;
+	for (i = 0; i < KEPT_COUNT; i++)
+	{
+		ccv_nnc_tensor_t* const h = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(b[i]), TENSOR_LIST(h), 0);
+		ccv_nnc_tensor_free(b[i]);
+		if (kept->expected[i])
+		{
+			kept->wrong += memcmp(h->data.u8, kept->expected[i]->data.u8, ccv_nnc_tensor_data_size_without_padding(params)) != 0;
+			ccv_nnc_tensor_free(h);
+		} else
+			kept->expected[i] = h;
+	}
+}
+
+static void* _kept_worker(void* const context)
+{
+	kept_t* const kept = (kept_t*)context;
+	ccv_nnc_stream_context_t* const stream = _stream_new(kept->device);
+	int i;
+	for (i = 0; i < kept->rounds; i++)
+	{
+		_kept_run(kept, stream);
+		kept->started = i + 1;
+	}
+	ccv_nnc_stream_context_free(stream);
+	return 0;
+}
+
+TEST_CASE("weights that are kept give their memory back before an allocation fails")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	const int is_default = !getenv("CCV_SYCL_WEIGHT_CACHE_MEMORY_MB");
+	void* blocks[1024];
+	int i, j, k;
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, 1);
+	const size_t w_count = (size_t)KEPT_CHANNELS * KEPT_CHANNELS * 9;
+	ccv_nnc_tensor_t* const hw = ccv_nnc_tensor_new(0, CPU_TENSOR_NCHW(32F, KEPT_CHANNELS, KEPT_CHANNELS, 3, 3), 0);
+	for (i = 0; i < w_count; i++)
+		hw->data.f32[i] = dsfmt_genrand_open_close(&dsfmt) * 0.0625 - 0.03125;
+	ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, 8, 8, KEPT_CHANNELS), 0);
+	for (i = 0; i < 8 * 8 * KEPT_CHANNELS; i++)
+		ha->data.f32[i] = dsfmt_genrand_open_close(&dsfmt) - 0.5;
+	for (i = 0; i < device_count; i++)
+	{
+		kept_t kept = {
+			.device = i
+		};
+		ccv_nnc_tensor_param_t w_params = hw->info, a_params = ha->info;
+		w_params.type = a_params.type = GPU(i);
+		w_params.datatype = a_params.datatype = CCV_16F;
+		ccv_nnc_tensor_param_t float_params = w_params;
+		float_params.datatype = CCV_32F;
+		ccv_nnc_tensor_t* const float_w = ccv_nnc_tensor_new(0, float_params, 0);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hw), TENSOR_LIST(float_w), 0);
+		float_params = a_params;
+		float_params.datatype = CCV_32F;
+		ccv_nnc_tensor_t* const float_a = ccv_nnc_tensor_new(0, float_params, 0);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ha), TENSOR_LIST(float_a), 0);
+		kept.a = ccv_nnc_tensor_new(0, a_params, 0);
+		ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(float_a), TENSOR_LIST(kept.a), 0);
+		kept.w[0] = ccv_nnc_tensor_new(0, w_params, 0);
+		ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(float_w), TENSOR_LIST(kept.w[0]), 0);
+		ccv_nnc_tensor_free(float_a);
+		ccv_nnc_tensor_free(float_w);
+		for (j = 1; j < KEPT_COUNT; j++)
+		{
+			kept.w[j] = ccv_nnc_tensor_new(0, w_params, 0);
+			ccv_nnc_cmd_exec(CMD_SCALAR_MUL_FORWARD(1 + j / 16.), ccv_nnc_no_hint, 0, TENSOR_LIST(kept.w[0]), TENSOR_LIST(kept.w[j]), 0);
+		}
+		ccv_nnc_stream_context_t* const stream = _stream_new(i);
+		_kept_run(&kept, stream);
+		size_t before, size, hit_count, new_count, last_new_count;
+		ccv_nnc_sycl_weight_cache_info(i, &before, &hit_count, &last_new_count);
+		int most = 0, count = 0;
+		while (most < 1024 && (blocks[most] = cumalloc(i, 128 * MB)))
+			++most;
+		for (j = 0; j < most; j++)
+			cufree(i, blocks[j]);
+		for (k = 0; k < 3; k++)
+			_kept_run(&kept, stream);
+		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &new_count);
+		if (is_default && before == 0) // Otherwise, an earlier case had some, and this got their memory. There are no new ones for a while.
+			{ REQUIRE(size >= KEPT_COUNT * (size_t)28 * MB, "all the weights should be kept, only %d MiB are", (int)(size / MB)); }
+		while (count < 1024 && (blocks[count] = cumalloc(i, 128 * MB)))
+			++count;
+		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &new_count);
+		for (j = 0; j < count; j++)
+			cufree(i, blocks[j]);
+		REQUIRE_EQ((int)(size / MB), 0, "should have given all of it back");
+		REQUIRE(count >= most - 1, "should get as much memory as without kept weights, %d blocks instead of %d", count, most);
+		for (k = 0; k < 2; k++)
+			_kept_run(&kept, stream);
+		REQUIRE(kept.failed == 0 && kept.wrong == 0, "%d commands failed and %d results are wrong on GPU %d", kept.failed, kept.wrong, i);
+		// Now somebody needs the memory while other threads use the weights.
+		sleep(6);
+		kept_t workers[4];
+		pthread_t threads[4];
+		for (k = 0; k < 4; k++)
+		{
+			workers[k] = kept;
+			workers[k].rounds = 12;
+			pthread_create(threads + k, 0, _kept_worker, workers + k);
+		}
+		for (k = 0; k < 4; k++)
+			while (workers[k].started < 4)
+				usleep(100);
+		ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &new_count);
+		if (is_default)
+			{ REQUIRE(size > 0, "should keep the weights again"); }
+		REQUIRE(!cumalloc(i, 1024 * 1024 * MB), "should not have a terabyte");
+		for (k = 0; k < 4; k++)
+			pthread_join(threads[k], 0);
+		for (k = 0; k < 4; k++)
+			{ REQUIRE(workers[k].failed == 0 && workers[k].wrong == 0, "thread %d on GPU %d: %d commands failed and %d results are wrong", k, i, workers[k].failed, workers[k].wrong); }
+		ccv_nnc_stream_context_free(stream);
+		for (j = 0; j < KEPT_COUNT; j++)
+		{
+			ccv_nnc_tensor_free(kept.w[j]);
+			ccv_nnc_tensor_free(kept.expected[j]);
+		}
+		ccv_nnc_tensor_free(kept.a);
+	}
+	ccv_nnc_tensor_free(hw);
+	ccv_nnc_tensor_free(ha);
 }
 
 #include "case_main.h"

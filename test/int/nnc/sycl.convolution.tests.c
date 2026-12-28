@@ -4,6 +4,8 @@
 #include <ccv.h>
 #include <nnc/ccv_nnc.h>
 #include <nnc/ccv_nnc_easy.h>
+#include <nnc/gpu/ccv_nnc_compat.h>
+#include <unistd.h>
 #include "nnc_parity.h"
 
 // CONVOLUTION and CONVOLUTION_TRANSPOSE. Kernels are OIHW on GPU for both formats.
@@ -541,6 +543,234 @@ TEST_CASE("convolution refuses a part of quantized weights")
 	ccv_nnc_tensor_free(a);
 	ccv_nnc_tensor_free(w);
 	ccv_nnc_tensor_free(b);
+}
+
+// The backend keeps the weights in the layout that oneDNN prefers (see "Weight Cache" in ccv_nnc_compat_sycl.cpp), from the second command
+// on that uses them. Nobody tells it when they change. Whatever was done to the weights, commands have to use what is there now.
+void ccv_nnc_sycl_weight_cache_info(const int device_id, size_t* const size, size_t* const hit_count, size_t* const new_count);
+
+enum {
+	CONV_WRITE_CUMEMCPY,
+	CONV_WRITE_FROM_CPU,
+	CONV_WRITE_SCALE, // By kernels, in place.
+	CONV_WRITE_ADD,
+	CONV_WRITE_VIEW,
+	CONV_WRITE_CONVERT,
+	CONV_WRITE_TRANSPOSE,
+	CONV_WRITE_DECODE,
+	CONV_WRITE_FILE,
+	CONV_WRITE_NEW_TENSOR,
+	CONV_WRITE_COUNT
+};
+
+static int _conv_run(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, ccv_nnc_tensor_t* const a, ccv_nnc_tensor_t* const w, ccv_nnc_tensor_t* const b, ccv_nnc_stream_context_t* const stream)
+{
+	return ccv_nnc_cmd_exec(cmd, hint, 0, TENSOR_LIST(a, w), TENSOR_LIST(b), stream) != CCV_NNC_EXEC_SUCCESS;
+}
+
+static ccv_nnc_tensor_t* _conv_copy(const ccv_nnc_tensor_t* const tensor, const int type)
+{
+	ccv_nnc_tensor_param_t params = tensor->info;
+	params.type = type;
+	ccv_nnc_tensor_t* const copy = ccv_nnc_tensor_new(0, params, 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)tensor), TENSOR_LIST(copy), 0);
+	return copy;
+}
+
+TEST_CASE("convolution with weights that change")
+{
+	const struct {
+		const char* name;
+		ccv_nnc_cmd_t cmd;
+		ccv_nnc_hint_t hint;
+		ccv_nnc_tensor_param_t a, w, b;
+	} rows[] = {
+		{ "3x3 NHWC", CMD_CONVOLUTION_FORWARD(1, 320, 3, 3, 320), HINT((1, 1), (1, 1)), NHWC(2, 32, 32, 320), NCHW(320, 320, 3, 3), NHWC(2, 32, 32, 320) },
+		{ "3x3 stride 2 NHWC", CMD_CONVOLUTION_FORWARD(1, 128, 3, 3, 64), HINT((2, 2), (1, 1)), NHWC(1, 64, 64, 64), NCHW(128, 64, 3, 3), NHWC(1, 32, 32, 128) },
+		{ "1x1 NHWC", CMD_CONVOLUTION_FORWARD(1, 256, 1, 1, 128), HINT((1, 1)), NHWC(1, 48, 48, 128), NCHW(256, 128, 1, 1), NHWC(1, 48, 48, 256) },
+		{ "3x3 NCHW", CMD_CONVOLUTION_FORWARD(1, 64, 3, 3, 96), HINT((1, 1), (1, 1)), NCHW(1, 96, 40, 40), NCHW(64, 96, 3, 3), NCHW(1, 64, 40, 40) },
+	};
+	enum { RUNS = 3 };
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	int d, r, i, j, k, round;
+	for (d = 0; d < device_count; d++)
+	{
+		int type = CCV_STREAM_CONTEXT_GPU;
+		CCV_STREAM_SET_DEVICE_ID(type, d);
+		ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(type);
+		size_t size, hit_count, new_count, last_hit_count;
+		ccv_nnc_sycl_weight_cache_info(d, &size, &last_hit_count, &new_count);
+		int reused = 0;
+		for (r = 0; r < sizeof(rows) / sizeof(rows[0]); r++)
+		{
+			dsfmt_t dsfmt;
+			dsfmt_init_gen_rand(&dsfmt, r + 1);
+			ccv_nnc_tensor_t* const fa = ccv_nnc_tensor_new(0, rows[r].a, 0);
+			for (i = 0; i < ccv_nnc_tensor_count(rows[r].a); i++)
+				fa->data.f32[i] = dsfmt_genrand_open_close(&dsfmt) * 2 - 1;
+			ccv_nnc_tensor_t* const a = _conv_device_tensor(fa, CCV_16F, d);
+			ccv_nnc_tensor_param_t w_params = rows[r].w, b_params = rows[r].b;
+			w_params.datatype = b_params.datatype = CCV_16F;
+			const size_t count = ccv_nnc_tensor_count(w_params);
+			const size_t w_size = ccv_nnc_tensor_data_size_without_padding(w_params);
+			const size_t b_size = ccv_nnc_tensor_data_size_without_padding(b_params);
+			// What the weights are after each write, and what this gives if nothing can be kept because they are new and only used once.
+			ccv_nnc_tensor_t* hw[CONV_WRITE_COUNT];
+			ccv_nnc_tensor_t* expected[CONV_WRITE_COUNT];
+			int failed = 0;
+			ccv_nnc_tensor_t* const fw = ccv_nnc_tensor_new(0, rows[r].w, 0);
+			for (i = 0; i < CONV_WRITE_COUNT; i++)
+			{
+				hw[i] = ccv_nnc_tensor_new(0, w_params, 0);
+				for (j = 0; j < count; j++)
+					fw->data.f32[j] = ((int)(dsfmt_genrand_open_close(&dsfmt) * 64) - 31.5) / 512.;
+				parity_from_float(fw->data.f32, hw[i]->data.u8, count, CCV_16F);
+			}
+			ccv_nnc_tensor_t* const qw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_palettize(w_params, 8, 1280), 0);
+			const size_t qw_size = ccv_nnc_tensor_data_size_without_padding(qw->info);
+			REQUIRE_EQ(ccv_nnc_palettize(hw[CONV_WRITE_DECODE]->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, count, 8, 1280, qw->data.u8, qw_size), qw_size, "should palettize the weights");
+			ccv_nnc_tensor_t* const gqw = _conv_copy(qw, parity_device_params(w_params, d).type);
+			ccv_nnc_depalettize(qw->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, qw_size, 8, 1280, hw[CONV_WRITE_DECODE]->data.u8, count);
+			// Half of what the one before is.
+			parity_to_float(hw[CONV_WRITE_SCALE - 1]->data.u8, fw->data.f32, count, CCV_16F);
+			for (j = 0; j < count; j++)
+				fw->data.f32[j] *= 0.5;
+			parity_from_float(fw->data.f32, hw[CONV_WRITE_SCALE]->data.u8, count, CCV_16F);
+			// And that plus something.
+			for (j = 0; j < count; j++)
+				fw->data.f32[j] += (j % 7 - 3) / 64.;
+			parity_from_float(fw->data.f32, hw[CONV_WRITE_ADD]->data.u8, count, CCV_16F);
+			ccv_nnc_tensor_t* const fdelta = ccv_nnc_tensor_new(0, rows[r].w, 0);
+			for (j = 0; j < count; j++)
+				fdelta->data.f32[j] = (j % 7 - 3) / 64.;
+			ccv_nnc_tensor_t* const delta = _conv_device_tensor(fdelta, CCV_16F, d);
+			// Then only some of the outer channels are written.
+			const int part_ofs = w_params.dim[0] / 4, part_dim = w_params.dim[0] / 2;
+			const size_t row_size = w_size / w_params.dim[0];
+			memcpy(hw[CONV_WRITE_VIEW]->data.u8, hw[CONV_WRITE_ADD]->data.u8, part_ofs * row_size);
+			memcpy(hw[CONV_WRITE_VIEW]->data.u8 + (part_ofs + part_dim) * row_size, hw[CONV_WRITE_ADD]->data.u8 + (part_ofs + part_dim) * row_size, w_size - (part_ofs + part_dim) * row_size);
+			for (i = 0; i < CONV_WRITE_COUNT; i++)
+			{
+				ccv_nnc_tensor_t* const w = _conv_copy(hw[i], parity_device_params(w_params, d).type);
+				ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, parity_device_params(b_params, d), 0);
+				failed += _conv_run(rows[r].cmd, rows[r].hint, a, w, b, 0);
+				expected[i] = _conv_copy(b, CCV_TENSOR_CPU_MEMORY);
+				ccv_nnc_tensor_free(w);
+				ccv_nnc_tensor_free(b);
+				if (i > 0)
+					{ REQUIRE(memcmp(expected[i]->data.u8, expected[i - 1]->data.u8, b_size) != 0, "other weights should give another result"); }
+			}
+			ccv_nnc_tensor_t* gw[CONV_WRITE_COUNT];
+			for (i = 0; i < CONV_WRITE_COUNT; i++)
+				gw[i] = _conv_copy(hw[i], parity_device_params(w_params, d).type);
+			parity_to_float(hw[CONV_WRITE_CONVERT]->data.u8, fw->data.f32, count, CCV_16F);
+			ccv_nnc_tensor_t* const convert = _conv_device_tensor(fw, CCV_32F, d);
+			// The same with the first two dimensions swapped.
+			ccv_nnc_tensor_param_t swapped_params = w_params;
+			swapped_params.dim[0] = w_params.dim[1], swapped_params.dim[1] = w_params.dim[0];
+			ccv_nnc_tensor_t* const swapped = ccv_nnc_tensor_new(0, parity_device_params(swapped_params, d), 0);
+			failed += ccv_nnc_cmd_exec(CMD_TRANSPOSE_FORWARD(0, 1), ccv_nnc_no_hint, 0, TENSOR_LIST(gw[CONV_WRITE_TRANSPOSE]), TENSOR_LIST(swapped), 0) != CCV_NNC_EXEC_SUCCESS;
+			char path[] = "/tmp/sycl.convolution.tests.XXXXXX";
+			const int fd = mkstemp(path);
+			REQUIRE(fd >= 0, "should be able to create a file");
+			unlink(path);
+			REQUIRE_EQ(pwrite(fd, hw[CONV_WRITE_FILE]->data.u8, w_size, 0), w_size, "should be able to write the file");
+			ccv_nnc_tensor_t* w = _conv_copy(hw[CONV_WRITE_NEW_TENSOR], parity_device_params(w_params, d).type);
+			ccv_nnc_tensor_t* b[RUNS];
+			for (k = 0; k < RUNS; k++)
+			{
+				b[k] = ccv_nnc_tensor_new(0, parity_device_params(b_params, d), 0);
+				failed += _conv_run(rows[r].cmd, rows[r].hint, a, w, b[k], stream);
+			}
+			REQUIRE_EQ(failed, 0, "%s should run on GPU %d", rows[r].name, d);
+			for (round = 0; round < 3 * CONV_WRITE_COUNT; round++)
+			{
+				const int write = round % CONV_WRITE_COUNT;
+				int status = CCV_NNC_EXEC_SUCCESS;
+				switch (write)
+				{
+					case CONV_WRITE_CUMEMCPY:
+						cumemcpy(w->data.u8, w->info.type, hw[write]->data.u8, CCV_TENSOR_CPU_MEMORY, w_size);
+						break;
+					case CONV_WRITE_FROM_CPU:
+						status = ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hw[write]), TENSOR_LIST(w), stream);
+						break;
+					case CONV_WRITE_SCALE:
+						status = ccv_nnc_cmd_exec(CMD_SCALAR_MUL_FORWARD(0.5), ccv_nnc_no_hint, 0, TENSOR_LIST(w), TENSOR_LIST(w), stream);
+						break;
+					case CONV_WRITE_ADD: // Like a LoRA.
+						status = ccv_nnc_cmd_exec(CMD_ADD_FORWARD(1, 1), ccv_nnc_no_hint, 0, TENSOR_LIST(w, delta), TENSOR_LIST(w), stream);
+						break;
+					case CONV_WRITE_VIEW: {
+						ccv_nnc_tensor_param_t part_params = w->info;
+						part_params.dim[0] = part_dim;
+						int stride[CCV_NNC_MAX_DIM_ALLOC] = {};
+						parity_get_stride(w->info.dim, stride);
+						ccv_nnc_tensor_view_t from = ccv_nnc_tensor_view(gw[write], part_params, DIM_ALLOC(part_ofs), stride);
+						ccv_nnc_tensor_view_t to = ccv_nnc_tensor_view(w, part_params, DIM_ALLOC(part_ofs), stride);
+						status = ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)&from), TENSOR_LIST((ccv_nnc_tensor_t*)&to), stream);
+						break;
+					}
+					case CONV_WRITE_CONVERT:
+						status = ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(convert), TENSOR_LIST(w), stream);
+						break;
+					case CONV_WRITE_TRANSPOSE:
+						status = ccv_nnc_cmd_exec(CMD_TRANSPOSE_FORWARD(0, 1), ccv_nnc_no_hint, 0, TENSOR_LIST(swapped), TENSOR_LIST(w), stream);
+						break;
+					case CONV_WRITE_DECODE:
+						ccv_nnc_depalettize(gqw->data.u8, CCV_16F, CCV_TENSOR_GET_MEMORY(w->info.type), qw_size, 8, 1280, w->data.u8, count);
+						break;
+					case CONV_WRITE_FILE:
+						cufileread(fd, 0, w->data.u8, w_size);
+						break;
+					case CONV_WRITE_NEW_TENSOR: {
+						const uint8_t* const old = w->data.u8;
+						ccv_nnc_tensor_free(w);
+						w = _conv_copy(hw[write], parity_device_params(w_params, d).type);
+						reused += w->data.u8 == old;
+						break;
+					}
+				}
+				REQUIRE_EQ(status, CCV_NNC_EXEC_SUCCESS, "write %d of %s should run", write, rows[r].name);
+				for (k = 0; k < RUNS; k++) // The first time these are new, then they are kept, then used again.
+					failed += _conv_run(rows[r].cmd, rows[r].hint, a, w, b[k], stream);
+				ccv_nnc_stream_context_wait(stream);
+				for (k = 0; k < RUNS; k++)
+				{
+					ccv_nnc_tensor_t* const hb = _conv_copy(b[k], CCV_TENSOR_CPU_MEMORY);
+					const int is_different = memcmp(hb->data.u8, expected[write]->data.u8, b_size) != 0;
+					ccv_nnc_tensor_free(hb);
+					REQUIRE(!is_different, "run %d after write %d in round %d should use the new weights, %s on GPU %d", k, write, round, rows[r].name, d);
+				}
+			}
+			REQUIRE_EQ(failed, 0, "all commands should run");
+			close(fd);
+			for (i = 0; i < CONV_WRITE_COUNT; i++)
+			{
+				ccv_nnc_tensor_free(hw[i]);
+				ccv_nnc_tensor_free(gw[i]);
+				ccv_nnc_tensor_free(expected[i]);
+			}
+			for (k = 0; k < RUNS; k++)
+				ccv_nnc_tensor_free(b[k]);
+			ccv_nnc_tensor_free(fa);
+			ccv_nnc_tensor_free(a);
+			ccv_nnc_tensor_free(fw);
+			ccv_nnc_tensor_free(w);
+			ccv_nnc_tensor_free(qw);
+			ccv_nnc_tensor_free(gqw);
+			ccv_nnc_tensor_free(fdelta);
+			ccv_nnc_tensor_free(delta);
+			ccv_nnc_tensor_free(convert);
+			ccv_nnc_tensor_free(swapped);
+		}
+		REQUIRE(reused > 0, "one of the new weights should have the address of the old ones, otherwise this doesn't test it");
+		ccv_nnc_sycl_weight_cache_info(d, &size, &hit_count, &new_count);
+		if (!getenv("CCV_SYCL_WEIGHT_CACHE_MEMORY_MB"))
+			{ REQUIRE(hit_count - last_hit_count >= CONV_WRITE_COUNT, "weights should be kept, otherwise this doesn't test it, there were %d", (int)(hit_count - last_hit_count)); }
+		ccv_nnc_stream_context_free(stream);
+	}
 }
 
 #include "case_main.h"

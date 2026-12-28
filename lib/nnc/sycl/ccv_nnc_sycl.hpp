@@ -27,6 +27,7 @@
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -56,6 +57,9 @@ void ccv_nnc_sycl_use_device_of(const void* const ptr);
 CCV_WARN_UNUSED(const dnnl::engine&) ccv_nnc_stream_context_get_dnnl_engine(const ccv_nnc_stream_context_t* const stream_context);
 CCV_WARN_UNUSED(const dnnl::stream&) ccv_nnc_stream_context_get_dnnl_stream(const ccv_nnc_stream_context_t* const stream_context);
 #endif
+// Everything that writes memory on a device without a command around it calls this, before and after. The weight cache relies on it. For
+// the outputs of a command, ccv_nnc_sycl_managed_scope_t does that.
+void ccv_nnc_sycl_written(const void* const ptr);
 // Copy between any two memories in stream order. The types are ccv_nnc_tensor_param_t.type of each side. If either side is
 // pageable host memory, or a side is on another device than the stream, this returns after the copy finished. On the NULL stream,
 // it starts after everything on the devices of both sides.
@@ -106,6 +110,8 @@ struct ccv_nnc_sycl_managed_scope_t {
 private:
 	struct state_t;
 	std::unique_ptr<state_t> state;
+	ccv_nnc_tensor_t* const* const outputs;
+	const int output_size;
 };
 
 // The body of every command goes between BEGIN and END. No C++ exception may leave a command, the callers are C. There is nothing to
@@ -1020,6 +1026,40 @@ CCV_WARN_UNUSED(static inline const uint8_t*) ccv_nnc_sycl_dense_data(const ccv_
 		return tensor->data.u8;
 	ccv_nnc_sycl_decode_qx(tensor->data.u8, tensor->info, workspace, stream_context);
 	return (const uint8_t*)workspace;
+}
+
+// MARK - Weight Cache
+
+// Weights that are decoded, or in the layout that a primitive prefers. To prepare them takes about as long as some of the kernels that
+// use them, thus, they stay on the device for the next command. See ccv_nnc_compat_sycl.cpp for what makes sure that they are current.
+// Keep this until everything that uses the data is submitted to the stream.
+struct ccv_nnc_sycl_weight_t {
+	ccv_nnc_sycl_weight_t() : copy(0), is_new(false) {}
+	ccv_nnc_sycl_weight_t(ccv_nnc_sycl_weight_t&& other) : copy(other.copy), is_new(other.is_new) { other.copy = 0; }
+	ccv_nnc_sycl_weight_t& operator=(ccv_nnc_sycl_weight_t&& other) { std::swap(copy, other.copy); std::swap(is_new, other.is_new); return *this; }
+	~ccv_nnc_sycl_weight_t();
+	// Where the prepared weights are, size bytes. 0 if they are not in the cache, prepare them in the workspace then. The key is
+	// everything that they depend on, apart from the values in source: two commands with the same key would prepare the same.
+	uint8_t* find(const ccv_nnc_stream_context_t* const stream_context, const void* const source, const std::string& key, const size_t size);
+	// Whether there is only space for them so far. Submit what prepares them to this stream, and then call set_ready.
+	bool is_empty(void) const { return is_new; }
+	void set_ready(const ccv_nnc_stream_context_t* const stream_context);
+private:
+	struct ccv_nnc_sycl_copy_t* copy;
+	bool is_new;
+};
+
+CCV_WARN_UNUSED(static inline std::string) ccv_nnc_sycl_weight_key(const char* const name, const ccv_nnc_tensor_param_t params, const void* const data = 0, const size_t size = 0)
+{
+	int values[3 + CCV_NNC_MAX_DIM_ALLOC] = { params.format, params.datatype, params.reserved };
+	const int nd = ccv_nnc_tensor_nd(params.dim);
+	for (int i = 0; i < nd; i++)
+		values[i + 3] = params.dim[i];
+	std::string key(name);
+	key.append((const char*)values, sizeof(values));
+	if (size)
+		key.append((const char*)data, size);
+	return key;
 }
 
 // MARK - oneDNN

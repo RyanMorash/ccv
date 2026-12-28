@@ -362,7 +362,9 @@ static void _ccv_nnc_sycl_decode(const char* const function, const void* const o
 		if (!stream_context)
 			ccv_nnc_sycl_use_device_of(output);
 		sycl::queue& queue = ccv_nnc_stream_context_get_queue(stream_context);
+		ccv_nnc_sycl_written(output);
 		f(queue);
+		ccv_nnc_sycl_written(output);
 		if (!stream_context)
 			queue.wait_and_throw();
 	} catch (const std::exception& e) {

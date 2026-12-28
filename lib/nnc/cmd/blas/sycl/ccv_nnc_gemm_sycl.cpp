@@ -246,6 +246,15 @@ static bool _ccv_nnc_sycl_gemm_is_aligned(const ccv_nnc_sycl_gemm_operand_t& ope
 
 // MARK - Multiplications
 
+void ccv_nnc_sycl_gemm_t::decode(const ccv_nnc_tensor_view_t* const tensor, const bool is_8i, const size_t size, ccv_nnc_sycl_gemm_operand_t* const operand)
+{
+	ccv_nnc_sycl_weight_t weight;
+	uint8_t* const data = weight.find(stream_context, tensor->data.u8, ccv_nnc_sycl_weight_key(is_8i ? "8i" : "dense", tensor->info), size);
+	operand->data = data;
+	operand->offset = data ? 0 : workspace.reserve(size);
+	decodes.push_back({ tensor, data, operand->offset, is_8i, std::move(weight) });
+}
+
 int ccv_nnc_sycl_gemm_t::tensor(const ccv_nnc_tensor_view_t* const tensor, ccv_nnc_sycl_gemm_operand_t* const operand, ccv_nnc_sycl_gemm_operand_t* const scale)
 {
 	operand->offset = 0;
@@ -274,18 +283,14 @@ int ccv_nnc_sycl_gemm_t::tensor(const ccv_nnc_tensor_view_t* const tensor, ccv_n
 	if (scale && subtype == CCV_NNC_QX_8I_ROWWISE_X && (format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_Q3_K || format == CCV_NNC_QX_8I_ROWWISE_Q4_K || format == CCV_NNC_QX_8I_ROWWISE_Q5_K || format == CCV_NNC_QX_8I_ROWWISE_Q6_K))
 	{
 		operand->datatype = CCV_NNC_SYCL_GEMM_8I;
-		operand->data = 0;
-		operand->offset = workspace.reserve(((count + 127) & ~(size_t)127) + row_count * CCV_GET_DATA_TYPE_SIZE(datatype));
-		scale->data = 0;
+		decode(tensor, true, ((count + 127) & ~(size_t)127) + row_count * CCV_GET_DATA_TYPE_SIZE(datatype), operand);
+		scale->data = operand->data;
 		scale->offset = operand->offset + ((count + 127) & ~(size_t)127);
 		scale->datatype = datatype;
-		decodes.push_back({ tensor, operand->offset, true });
 		return 1;
 	}
 	operand->datatype = datatype;
-	operand->data = 0;
-	operand->offset = workspace.reserve(ccv_nnc_sycl_dense_workspace_size(tensor->info));
-	decodes.push_back({ tensor, operand->offset, false });
+	decode(tensor, false, ccv_nnc_sycl_dense_workspace_size(tensor->info), operand);
 	return 1;
 }
 
@@ -537,13 +542,17 @@ void ccv_nnc_sycl_gemm_t::run(void)
 	const size_t codes = workspace.reserve(codes_size);
 	const size_t a_scale = workspace.reserve(a_scale_size);
 	workspace.commit(stream_context);
-	for (const auto& decode : decodes)
+	for (auto& decode : decodes)
 	{
+		if (decode.data && !decode.weight.is_empty())
+			continue;
 		const ccv_nnc_tensor_param_t params = decode.tensor->info;
+		uint8_t* const data = decode.data ? decode.data : workspace.at<uint8_t>(decode.offset);
 		if (decode.is_8i)
-			ccv_nnc_sycl_unpack_8i_rowwise_x(decode.tensor->data.u8, params, workspace.at<uint8_t>(decode.offset), stream_context);
+			ccv_nnc_sycl_unpack_8i_rowwise_x(decode.tensor->data.u8, params, data, stream_context);
 		else
-			ccv_nnc_sycl_decode_qx(decode.tensor->data.u8, params, workspace.at<uint8_t>(decode.offset), stream_context);
+			ccv_nnc_sycl_decode_qx(decode.tensor->data.u8, params, data, stream_context);
+		decode.weight.set_ready(stream_context);
 	}
 	sycl::queue& queue = ccv_nnc_stream_context_get_queue(stream_context);
 	for (const auto& copy : copies)

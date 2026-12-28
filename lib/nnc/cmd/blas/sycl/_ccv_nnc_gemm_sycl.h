@@ -37,8 +37,9 @@ struct ccv_nnc_sycl_gemm_primitive_t;
 // All multiplications of one command. There is only one workspace, hence, everything is prepared first, and submitted in run.
 struct ccv_nnc_sycl_gemm_t {
 	explicit ccv_nnc_sycl_gemm_t(ccv_nnc_stream_context_t* const stream_context) : stream_context(stream_context) {}
-	// Sets the data, the offset and the data type. Quantized tensors are decoded into the workspace. With a scale, row-wise int8
-	// weights stay as they are, and the packed ones are only unpacked: the data type is CCV_NNC_SYCL_GEMM_8I, and scale is set too.
+	// Sets the data, the offset and the data type. Quantized tensors are decoded into the workspace or the weight cache. With a scale,
+	// row-wise int8 weights stay as they are, and the packed ones are only unpacked: the data type is CCV_NNC_SYCL_GEMM_8I, and scale is
+	// set too.
 	// Returns 0 if the tensor is not supported.
 	CCV_WARN_UNUSED(int) tensor(const ccv_nnc_tensor_view_t* const tensor, ccv_nnc_sycl_gemm_operand_t* const operand, ccv_nnc_sycl_gemm_operand_t* const scale);
 	// Returns 0 if this multiplication is not supported.
@@ -47,8 +48,10 @@ struct ccv_nnc_sycl_gemm_t {
 private:
 	struct decode_t {
 		const ccv_nnc_tensor_view_t* tensor;
+		uint8_t* data; // 0 for the workspace.
 		size_t offset;
 		bool is_8i;
+		ccv_nnc_sycl_weight_t weight;
 	};
 	struct copy_t {
 		ccv_nnc_sycl_views_t<2> views;
@@ -60,6 +63,7 @@ private:
 		ccv_nnc_sycl_gemm_operand_t a, w, scale, a_scale, a_dense, bias, b;
 		int64_t m, k;
 	};
+	void decode(const ccv_nnc_tensor_view_t* const tensor, const bool is_8i, const size_t size, ccv_nnc_sycl_gemm_operand_t* const operand);
 	CCV_WARN_UNUSED(int) dense(const ccv_nnc_sycl_gemm_param_t& params, const int datatype, const bool is_output, ccv_nnc_sycl_gemm_operand_t* const operand);
 	CCV_WARN_UNUSED(int) split(const ccv_nnc_sycl_gemm_param_t& params, const int i);
 	uint8_t* at(const ccv_nnc_sycl_gemm_operand_t& operand) const { return operand.data ? (uint8_t*)operand.data + operand.offset : workspace.at<uint8_t>(operand.offset); }
