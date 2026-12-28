@@ -18,7 +18,7 @@ static int _ccv_nnc_mul_scale(const float p, const ccv_nnc_tensor_view_t* const 
 	}
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(c_datatype, [&](const auto type) {
 		using T = typename decltype(type)::type;
-		ccv_nnc_sycl_unary(queue, views, (const T*)ap, (T*)cp, [=](const float a) { return p * a; });
+		ccv_nnc_sycl_walk_unary(queue, views, (const T*)ap, (T*)cp, [=](const float a) { return p * a; });
 	});
 }
 
@@ -64,7 +64,7 @@ static int _ccv_nnc_mul_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint,
 	}
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(c_datatype, [&](const auto type) {
 		using T = typename decltype(type)::type;
-		ccv_nnc_sycl_binary(queue, views, (const T*)ap, (const T*)bp, (T*)cp, [=](const float a, const float b) { return p * a * b; });
+		ccv_nnc_sycl_walk_binary(queue, views, (const T*)ap, (const T*)bp, (T*)cp, [=](const float a, const float b) { return p * a * b; });
 	});
 	CCV_NNC_SYCL_END(cmd)
 }
@@ -97,7 +97,7 @@ static int _ccv_nnc_scalar_mul_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_
 	if (a->info.datatype == CCV_32S && c->info.datatype == CCV_32S)
 	{
 		// Goes through float and rounds towards zero, as CUDA does.
-		ccv_nnc_sycl_unary(queue, views, (const int32_t*)a->data.u8, (int32_t*)c->data.u8, [=](const int32_t a) { return (int32_t)(p * (float)a); });
+		ccv_nnc_sycl_walk_unary(queue, views, (const int32_t*)a->data.u8, (int32_t*)c->data.u8, [=](const int32_t a) { return (int32_t)(p * (float)a); });
 		return CCV_NNC_EXEC_SUCCESS;
 	}
 	return _ccv_nnc_mul_scale(p, a, c, views, queue);

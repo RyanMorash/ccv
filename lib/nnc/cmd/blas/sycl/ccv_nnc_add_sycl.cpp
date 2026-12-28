@@ -35,7 +35,7 @@ static int _ccv_nnc_add_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint,
 		}
 		return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(c_datatype, [&](const auto type) {
 			using T = typename decltype(type)::type;
-			ccv_nnc_sycl_unary(queue, views, (const T*)ap, (T*)cp, [=](const float a) { return p * a; });
+			ccv_nnc_sycl_walk_unary(queue, views, (const T*)ap, (T*)cp, [=](const float a) { return p * a; });
 		});
 	}
 	const uint8_t* const bp = b->data.u8;
@@ -52,7 +52,7 @@ static int _ccv_nnc_add_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint,
 	}
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(c_datatype, [&](const auto type) {
 		using T = typename decltype(type)::type;
-		ccv_nnc_sycl_binary(queue, views, (const T*)ap, (const T*)bp, (T*)cp, [=](const float a, const float b) { return p * a + q * b; });
+		ccv_nnc_sycl_walk_binary(queue, views, (const T*)ap, (const T*)bp, (T*)cp, [=](const float a, const float b) { return p * a + q * b; });
 	});
 	CCV_NNC_SYCL_END(cmd)
 }

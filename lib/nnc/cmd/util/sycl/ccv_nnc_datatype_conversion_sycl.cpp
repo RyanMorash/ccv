@@ -38,7 +38,7 @@ static int _ccv_nnc_datatype_conversion(const ccv_nnc_cmd_t cmd, const ccv_nnc_h
 			return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_REAL_TYPES, int32_t>(b->info.datatype, [&](auto t) {
 				using B = typename decltype(t)::type;
 				if constexpr (!std::is_same_v<A, B>)
-					ccv_nnc_sycl_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const ccv_nnc_sycl_compute_t<A> x) {
+					ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const ccv_nnc_sycl_compute_t<A> x) {
 						return x;
 					});
 			});

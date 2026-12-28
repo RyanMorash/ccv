@@ -15,7 +15,7 @@ static int _ccv_nnc_sigmoid_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t h
 	sycl::queue& queue = ccv_nnc_stream_context_get_queue(stream_context);
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(a->info.datatype, [&](const auto type) {
 		using T = typename decltype(type)::type;
-		ccv_nnc_sycl_unary(queue, views, (const T*)a->data.u8, (T*)b->data.u8, [](const float x) { return 1.f / (1.f + sycl::exp(-x)); });
+		ccv_nnc_sycl_walk_unary(queue, views, (const T*)a->data.u8, (T*)b->data.u8, [](const float x) { return 1.f / (1.f + sycl::exp(-x)); });
 	});
 	CCV_NNC_SYCL_END(cmd)
 }

@@ -24,6 +24,7 @@
 #include <oneapi/dnnl/dnnl_sycl.hpp>
 #endif
 #include <algorithm>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
@@ -606,6 +607,214 @@ static void ccv_nnc_sycl_binary(sycl::queue& queue, const ccv_nnc_sycl_views_t<3
 		} else
 			for (size_t j = i * V; j < count; j++)
 				c[j] = (C)(ccv_nnc_sycl_compute_t<C>)op((ccv_nnc_sycl_compute_t<A>)a[j], (ccv_nnc_sycl_compute_t<B>)b[j]);
+	});
+}
+
+// MARK - Walk
+
+// The end of what a kernel touched is still in the L3 cache (18 MB on a B60) when the next one starts. If that takes the same tensor from the end
+// to the beginning, it doesn't have to read this part from memory, and if both work in place, it isn't even written in between. Measured for 64 MB:
+// 262 us in place of 338. Only the order of the work-groups changes, the results are the same either way.
+
+// Whether the next kernel should start at the end, and remembers what it touches: call it once for each launch, with its large operands. bytes is
+// about how much it reads and writes, nothing is done for small ones, which are in the cache anyway.
+CCV_WARN_UNUSED(bool) ccv_nnc_sycl_walk_back(const std::initializer_list<const void*> operands, const size_t bytes);
+
+// The same as ccv_nnc_sycl_unravel for less than 2^31 elements and offsets: no divisions and no 64-bit multiplications.
+template<int N>
+struct ccv_nnc_sycl_index_t {
+	int nd;
+	uint32_t dim[CCV_NNC_SYCL_MAX_DIM];
+	uint32_t magic[CCV_NNC_SYCL_MAX_DIM];
+	uint32_t shift[CCV_NNC_SYCL_MAX_DIM];
+	int32_t stride[N][CCV_NNC_SYCL_MAX_DIM];
+	// x / dim is (x * magic) >> (32 + shift), with magic = ceil(2^(31 + bits) / dim) and 2^bits >= dim. That is exact for x < 2^31 and dim > 1.
+	CCV_WARN_UNUSED(bool) init(const ccv_nnc_sycl_views_t<N>& views)
+	{
+		if (views.count > INT32_MAX)
+			return false;
+		nd = 0;
+		int64_t most[N] = {};
+		for (int i = 0; i < views.nd; i++)
+		{
+			if (views.dim[i] == 1 && (nd > 0 || i < views.nd - 1)) // Can be left after vectorizing.
+				continue;
+			uint32_t bits = 1;
+			while (((int64_t)1 << bits) < views.dim[i])
+				bits++;
+			dim[nd] = (uint32_t)views.dim[i];
+			magic[nd] = (uint32_t)((((uint64_t)1 << (31 + bits)) + views.dim[i] - 1) / views.dim[i]);
+			shift[nd] = bits - 1;
+			for (int j = 0; j < N; j++)
+			{
+				if (views.stride[j][i] < 0 || views.stride[j][i] > INT32_MAX)
+					return false;
+				most[j] += (views.dim[i] - 1) * views.stride[j][i];
+				if (most[j] > INT32_MAX)
+					return false;
+				stride[j][nd] = (int32_t)views.stride[j][i];
+			}
+			nd++;
+		}
+		return true;
+	}
+	void operator()(const uint32_t i, int64_t* const offset) const
+	{
+		uint32_t rest = i;
+		int32_t x[N] = {};
+		const auto step = [&](const int k) {
+			const uint32_t next = sycl::mul_hi(rest, magic[k]) >> shift[k];
+			const int32_t at = (int32_t)(rest - next * dim[k]);
+			for (int j = 0; j < N; j++)
+				x[j] += at * stride[j][k];
+			rest = next;
+		};
+		if (nd > 1)
+			step(0);
+		if (nd > 2)
+			step(1);
+		for (int k = 2; k < nd - 1; k++)
+			step(k);
+		for (int j = 0; j < N; j++)
+			offset[j] = x[j] + (int32_t)rest * stride[j][nd - 1];
+	}
+};
+
+// ccv_nnc_sycl_for_each in either direction.
+template<int N, typename F>
+static void ccv_nnc_sycl_walk_each(sycl::queue& queue, const ccv_nnc_sycl_views_t<N>& views, const bool back, const F f)
+{
+	const size_t count = views.count;
+	if (!count)
+		return;
+	const sycl::nd_range<1> range = ccv_nnc_sycl_nd_range(count);
+	const size_t last = range.get_group_range()[0] - 1;
+	ccv_nnc_sycl_index_t<N> index;
+	if (index.init(views))
+	{
+		queue.parallel_for(range, [=](sycl::nd_item<1> item) {
+			const uint32_t group = (uint32_t)(back ? last - item.get_group(0) : item.get_group(0));
+			const uint32_t i = group * CCV_NNC_SYCL_LOCAL_SIZE + (uint32_t)item.get_local_id(0);
+			if (i >= (uint32_t)count)
+				return;
+			int64_t offset[N];
+			index(i, offset);
+			f((const int64_t*)offset);
+		});
+		return;
+	}
+	const bool is_32_bit = count <= UINT32_MAX;
+	const ccv_nnc_sycl_views_t<N> v = views;
+	queue.parallel_for(range, [=](sycl::nd_item<1> item) {
+		const size_t i = (back ? last - item.get_group(0) : item.get_group(0)) * CCV_NNC_SYCL_LOCAL_SIZE + item.get_local_id(0);
+		if (i >= count)
+			return;
+		int64_t offset[N];
+		ccv_nnc_sycl_unravel<N>(v.nd, v.dim, v.stride, i, is_32_bit, offset);
+		f((const int64_t*)offset);
+	});
+}
+
+// ccv_nnc_sycl_unary, but it picks the direction.
+template<typename A, typename B, typename Op>
+static void ccv_nnc_sycl_walk_unary(sycl::queue& queue, const ccv_nnc_sycl_views_t<2>& views, const A* const a, B* const b, const Op op)
+{
+	using vector_a = ccv_nnc_sycl_vector_t<A>;
+	using vector_b = ccv_nnc_sycl_vector_t<B>;
+	constexpr int V = CCV_NNC_SYCL_VECTOR_SIZE;
+	if (!views.count)
+		return;
+	const bool is_aligned = vector_a::is_aligned(a) && vector_b::is_aligned(b);
+	const bool back = ccv_nnc_sycl_walk_back({ b, a }, views.count * (sizeof(A) + sizeof(B)));
+	if (views.contiguous() && is_aligned)
+	{
+		const size_t count = views.count;
+		const sycl::nd_range<1> range = ccv_nnc_sycl_nd_range((count + V - 1) / V);
+		const size_t last = range.get_group_range()[0] - 1;
+		queue.parallel_for(range, [=](sycl::nd_item<1> item) {
+			const size_t i = (back ? last - item.get_group(0) : item.get_group(0)) * CCV_NNC_SYCL_LOCAL_SIZE + item.get_local_id(0);
+			if ((i + 1) * V <= count)
+			{
+				const typename vector_a::type va = vector_a::load(a, i);
+				typename vector_b::type vb;
+				for (int j = 0; j < V; j++)
+					vector_b::set(vb, j, op(vector_a::get(va, j)));
+				vector_b::store(b, i, vb);
+			} else
+				for (size_t j = i * V; j < count; j++)
+					b[j] = (B)(ccv_nnc_sycl_compute_t<B>)op((ccv_nnc_sycl_compute_t<A>)a[j]);
+		});
+		return;
+	}
+	ccv_nnc_sycl_views_t<2> vectors;
+	if (is_aligned && ccv_nnc_sycl_views_vectorize(views, &vectors) && vectors.stride[1][0] == 1)
+	{
+		const bool repeat_a = vectors.stride[0][0] == 0;
+		ccv_nnc_sycl_walk_each(queue, vectors, back, [=](const int64_t* const offset) {
+			const typename vector_a::type va = vector_a::load(a, offset[0], repeat_a);
+			typename vector_b::type vb;
+			for (int j = 0; j < V; j++)
+				vector_b::set(vb, j, op(vector_a::get(va, j)));
+			vector_b::store(b, offset[1], vb);
+		});
+		return;
+	}
+	ccv_nnc_sycl_walk_each(queue, views, back, [=](const int64_t* const offset) {
+		b[offset[1]] = (B)(ccv_nnc_sycl_compute_t<B>)op((ccv_nnc_sycl_compute_t<A>)a[offset[0]]);
+	});
+}
+
+// ccv_nnc_sycl_binary, but it picks the direction.
+template<typename A, typename B, typename C, typename Op>
+static void ccv_nnc_sycl_walk_binary(sycl::queue& queue, const ccv_nnc_sycl_views_t<3>& views, const A* const a, const B* const b, C* const c, const Op op)
+{
+	using vector_a = ccv_nnc_sycl_vector_t<A>;
+	using vector_b = ccv_nnc_sycl_vector_t<B>;
+	using vector_c = ccv_nnc_sycl_vector_t<C>;
+	constexpr int V = CCV_NNC_SYCL_VECTOR_SIZE;
+	if (!views.count)
+		return;
+	const bool is_aligned = vector_a::is_aligned(a) && vector_b::is_aligned(b) && vector_c::is_aligned(c);
+	// An input that repeats is small, and its place in the cache doesn't matter.
+	const bool back = ccv_nnc_sycl_walk_back({ c, ccv_nnc_sycl_views_is_broadcast(views, 0) ? 0 : (const void*)a, ccv_nnc_sycl_views_is_broadcast(views, 1) ? 0 : (const void*)b }, views.count * (sizeof(A) + sizeof(B) + sizeof(C)));
+	if (views.contiguous() && is_aligned)
+	{
+		const size_t count = views.count;
+		const sycl::nd_range<1> range = ccv_nnc_sycl_nd_range((count + V - 1) / V);
+		const size_t last = range.get_group_range()[0] - 1;
+		queue.parallel_for(range, [=](sycl::nd_item<1> item) {
+			const size_t i = (back ? last - item.get_group(0) : item.get_group(0)) * CCV_NNC_SYCL_LOCAL_SIZE + item.get_local_id(0);
+			if ((i + 1) * V <= count)
+			{
+				const typename vector_a::type va = vector_a::load(a, i);
+				const typename vector_b::type vb = vector_b::load(b, i);
+				typename vector_c::type vc;
+				for (int j = 0; j < V; j++)
+					vector_c::set(vc, j, op(vector_a::get(va, j), vector_b::get(vb, j)));
+				vector_c::store(c, i, vc);
+			} else
+				for (size_t j = i * V; j < count; j++)
+					c[j] = (C)(ccv_nnc_sycl_compute_t<C>)op((ccv_nnc_sycl_compute_t<A>)a[j], (ccv_nnc_sycl_compute_t<B>)b[j]);
+		});
+		return;
+	}
+	ccv_nnc_sycl_views_t<3> vectors;
+	if (is_aligned && ccv_nnc_sycl_views_vectorize(views, &vectors) && vectors.stride[2][0] == 1)
+	{
+		const bool repeat_a = vectors.stride[0][0] == 0;
+		const bool repeat_b = vectors.stride[1][0] == 0;
+		ccv_nnc_sycl_walk_each(queue, vectors, back, [=](const int64_t* const offset) {
+			const typename vector_a::type va = vector_a::load(a, offset[0], repeat_a);
+			const typename vector_b::type vb = vector_b::load(b, offset[1], repeat_b);
+			typename vector_c::type vc;
+			for (int j = 0; j < V; j++)
+				vector_c::set(vc, j, op(vector_a::get(va, j), vector_b::get(vb, j)));
+			vector_c::store(c, offset[2], vc);
+		});
+		return;
+	}
+	ccv_nnc_sycl_walk_each(queue, views, back, [=](const int64_t* const offset) {
+		c[offset[2]] = (C)(ccv_nnc_sycl_compute_t<C>)op((ccv_nnc_sycl_compute_t<A>)a[offset[0]], (ccv_nnc_sycl_compute_t<B>)b[offset[1]]);
 	});
 }
 

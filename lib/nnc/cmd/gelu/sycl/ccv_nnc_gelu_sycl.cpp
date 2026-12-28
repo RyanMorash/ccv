@@ -19,9 +19,9 @@ static int _ccv_nnc_gelu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(b->info.datatype, [&](const auto b_type) {
 			using B = typename decltype(b_type)::type;
 			if (tanh)
-				ccv_nnc_sycl_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x / (1.f + sycl::exp(-2.f * 0.797884560802865355f * (x + 0.044715f * x * x * x))); });
+				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x / (1.f + sycl::exp(-2.f * 0.797884560802865355f * (x + 0.044715f * x * x * x))); });
 			else
-				ccv_nnc_sycl_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x * 0.5f * sycl::erfc(x * -0.70710678118654752440f); });
+				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x * 0.5f * sycl::erfc(x * -0.70710678118654752440f); });
 		});
 	});
 	CCV_NNC_SYCL_END(cmd)

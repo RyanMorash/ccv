@@ -101,7 +101,7 @@ static int _ccv_nnc_ewsum_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hin
 		return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES, int32_t>(c->info.datatype, [&](const auto type) {
 			using T = typename decltype(type)::type;
 			using compute = ccv_nnc_sycl_compute_t<T>;
-			ccv_nnc_sycl_binary(queue, views, (const T*)a->data.u8, (const T*)b->data.u8, (T*)c->data.u8, [](const compute a, const compute b) { return a + b; });
+			ccv_nnc_sycl_walk_binary(queue, views, (const T*)a->data.u8, (const T*)b->data.u8, (T*)c->data.u8, [](const compute a, const compute b) { return a + b; });
 		});
 	}
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES, int32_t>(c->info.datatype, [&](const auto type) {

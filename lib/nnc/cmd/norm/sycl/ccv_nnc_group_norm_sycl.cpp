@@ -140,8 +140,10 @@ struct norm_row_t {
 
 // sub_groups for each row, all of these are one work-group. If that is 1, every sub-group takes several rows, one after the other. The
 // scale and the bias are either for each element, or for the row.
-template<typename T, bool VARIANCE>
-static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_context, const norm_views_t& keep_views, const norm_row_t& norm_row, const int sub_groups)
+// AFFINE is for layer norm with a scale and a bias, or RMS norm with a scale, if these are for each element and have the data type of the tensors, as
+// in all models: then the loads don't depend on any condition and are under way at the same time. Without it, both can be anything.
+template<typename T, bool VARIANCE, bool AFFINE>
+static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_context, const norm_views_t& keep_views, const norm_row_t& norm_row, const int sub_groups, const bool back)
 {
 	constexpr int V = NORM_VECTOR_SIZE;
 	const norm_context_t context = norm_context;
@@ -153,16 +155,16 @@ static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_con
 	const size_t local_size = sub_groups == 1 ? (size_t)CCV_NNC_SYCL_LOCAL_SIZE : (size_t)sub_groups * NORM_SUB_GROUP_SIZE;
 	const size_t rows = sub_groups > 1 ? 1 : ccv_min(ccv_max(keep.count / NORM_ROW_SUB_GROUPS, (size_t)1), ccv_max((size_t)NORM_ROW_TILE_COUNT / norm_row.count, (size_t)1));
 	const size_t group_rows = sub_groups > 1 ? 1 : rows * NORM_GROUP_SUB_GROUPS;
-	const size_t global_size = (keep.count + group_rows - 1) / group_rows * local_size;
+	const size_t groups = (keep.count + group_rows - 1) / group_rows;
 	const uint32_t step = sub_groups * NORM_MESSAGE_COUNT; // From one message of this sub-group to the next.
 	const uint32_t steps = (count + step - 1) / step;
 	const T* const a = (const T*)context.data[NORM_A];
 	T* const b = (T*)context.data[NORM_B];
-	queue.parallel_for(sycl::nd_range<1>(global_size, local_size), [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(NORM_SUB_GROUP_SIZE)]] {
+	queue.parallel_for(sycl::nd_range<1>(groups * local_size, local_size), [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(NORM_SUB_GROUP_SIZE)]] {
 		const sycl::sub_group sub_group = item.get_sub_group();
 		const uint32_t sub_group_id = sub_group.get_group_linear_id();
 		const uint32_t lane = sub_group.get_local_linear_id();
-		const size_t row_begin = item.get_group(0) * group_rows + (sub_groups > 1 ? 0 : sub_group_id * rows);
+		const size_t row_begin = (back ? groups - 1 - item.get_group(0) : item.get_group(0)) * group_rows + (sub_groups > 1 ? 0 : sub_group_id * rows);
 		const size_t row_end = sycl::min(row_begin + rows, keep.count);
 		const uint32_t begin = sub_groups > 1 ? sub_group_id * NORM_MESSAGE_COUNT : 0;
 		const uint32_t first = begin + lane * V;
@@ -253,6 +255,13 @@ static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_con
 				const uint32_t j = first + i * step;
 				if (j >= count)
 					continue;
+				typename ccv_nnc_sycl_vector_t<T>::type scales, biases;
+				if constexpr (AFFINE)
+				{
+					scales = ccv_nnc_sycl_vector_t<T>::load((const T*)context.data[NORM_SCALE] + offset[NORM_SCALE] + j, (size_t)0);
+					if constexpr (VARIANCE)
+						biases = ccv_nnc_sycl_vector_t<T>::load((const T*)context.data[NORM_BIAS] + offset[NORM_BIAS] + j, (size_t)0);
+				}
 				float x[V];
 				if (i == 0)
 					for (int k = 0; k < V; k++)
@@ -261,6 +270,16 @@ static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_con
 					_ccv_nnc_norm_load_vector(ap + j, x);
 				for (int k = 0; k < V; k++)
 					x[k] = (x[k] - mean) * multiplier;
+				if constexpr (AFFINE)
+				{
+					for (int k = 0; k < V; k++)
+						x[k] *= ccv_nnc_sycl_vector_t<T>::get(scales, k);
+					if constexpr (VARIANCE)
+						for (int k = 0; k < V; k++)
+							x[k] += ccv_nnc_sycl_vector_t<T>::get(biases, k) * context.output_scale;
+					_ccv_nnc_norm_store_vector(bp + j, x);
+					continue;
+				}
 				if (context.data[NORM_SCALE])
 				{
 					float scale[V];
@@ -1072,10 +1091,17 @@ static int _ccv_nnc_norm(const norm_context_t& context, const norm_dims_t& dims,
 				return CCV_NNC_EXEC_SUCCESS;
 			}
 			const int sub_groups = row.count <= 1024 ? 1 : (row.count <= 2048 ? 2 : (row.count <= 4096 ? 4 : 8));
-			if (is_variance)
-				_ccv_nnc_norm_row<T, true>(queue, context, keep, row, sub_groups);
+			const bool back = ccv_nnc_sycl_walk_back({ context.data[NORM_B], context.data[NORM_A], is_gated ? context.data[NORM_BIAS] : 0 }, keep.count * reduce.count * sizeof(T) * 2);
+			const auto is_affine = [&](const int i, const int64_t stride) { return context.data[i] && context.datatype[i] == ccv_nnc_sycl_traits_t<T>::datatype && stride == 1; };
+			const bool has_scale = is_affine(NORM_SCALE, row.scale_stride);
+			if (is_variance && has_scale && is_affine(NORM_BIAS, row.bias_stride))
+				_ccv_nnc_norm_row<T, true, true>(queue, context, keep, row, sub_groups, back);
+			else if (is_variance)
+				_ccv_nnc_norm_row<T, true, false>(queue, context, keep, row, sub_groups, back);
+			else if (has_scale && !context.data[NORM_BIAS])
+				_ccv_nnc_norm_row<T, false, true>(queue, context, keep, row, sub_groups, back);
 			else
-				_ccv_nnc_norm_row<T, false>(queue, context, keep, row, sub_groups);
+				_ccv_nnc_norm_row<T, false, false>(queue, context, keep, row, sub_groups, back);
 			return CCV_NNC_EXEC_SUCCESS;
 		}
 		if (!is_gated)

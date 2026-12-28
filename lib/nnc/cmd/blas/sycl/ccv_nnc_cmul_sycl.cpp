@@ -95,14 +95,15 @@ static int _ccv_nnc_cmul_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	if (_ccv_nnc_cmul_is_aligned(ap, a_datatype) && _ccv_nnc_cmul_is_aligned(bp, b_datatype) && _ccv_nnc_cmul_is_aligned(cp, c_datatype) &&
 		ccv_nnc_sycl_views_vectorize(views, &vectors) && vectors.stride[0][0] == 1 && vectors.stride[1][0] == 1 && vectors.stride[2][0] == 1)
 	{
+		const bool back = ccv_nnc_sycl_walk_back({ cp, ccv_nnc_sycl_views_is_broadcast(views, 0) ? 0 : ap, ccv_nnc_sycl_views_is_broadcast(views, 1) ? 0 : bp }, views.count * 3 * CCV_GET_DATA_TYPE_SIZE(c_datatype));
 		if (a_datatype == c_datatype && b_datatype == c_datatype)
 			return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(c_datatype, [&](const auto type) {
 				using T = typename decltype(type)::type;
-				ccv_nnc_sycl_for_each(queue, vectors, [=](const int64_t* const offset) {
+				ccv_nnc_sycl_walk_each(queue, vectors, back, [=](const int64_t* const offset) {
 					_ccv_nnc_cmul_store_vector<T>(cp, offset[2], _ccv_nnc_cmul(_ccv_nnc_cmul_load_vector<T>(ap, offset[0]), _ccv_nnc_cmul_load_vector<T>(bp, offset[1]), sign));
 				});
 			});
-		ccv_nnc_sycl_for_each(queue, vectors, [=](const int64_t* const offset) {
+		ccv_nnc_sycl_walk_each(queue, vectors, back, [=](const int64_t* const offset) {
 			_ccv_nnc_cmul_store_vector(cp, c_datatype, offset[2], _ccv_nnc_cmul(_ccv_nnc_cmul_load_vector(ap, a_datatype, offset[0]), _ccv_nnc_cmul_load_vector(bp, b_datatype, offset[1]), sign));
 		});
 		return CCV_NNC_EXEC_SUCCESS;

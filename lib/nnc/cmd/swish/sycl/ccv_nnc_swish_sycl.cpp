@@ -17,9 +17,9 @@ static int _ccv_nnc_swish_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hin
 		return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(b->info.datatype, [&](const auto b_type) {
 			using B = typename decltype(b_type)::type;
 			if (beta == 1)
-				ccv_nnc_sycl_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x / (1.f + sycl::exp(-x)); });
+				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x / (1.f + sycl::exp(-x)); });
 			else
-				ccv_nnc_sycl_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [=](const float x) { return x / (1.f + sycl::exp(-beta * x)); });
+				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [=](const float x) { return x / (1.f + sycl::exp(-beta * x)); });
 		});
 	});
 	CCV_NNC_SYCL_END(cmd)

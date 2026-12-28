@@ -1,4 +1,5 @@
 #include <nnc/sycl/ccv_nnc_sycl.hpp>
+#include <mutex>
 
 // The views in units of T instead of elements, if every row consists of whole and aligned Ts on both sides.
 template<typename T>
@@ -141,4 +142,37 @@ void ccv_nnc_sycl_move(sycl::queue& queue, const ccv_nnc_sycl_views_t<2>& views,
 	rest.count = views.count / views.dim[0] * rest.dim[0];
 	if (rest.count)
 		_ccv_nnc_sycl_move_elements(queue, rest, (const uint8_t*)a + block_count * block_size * views.stride[0][0] * datatype_size, (uint8_t*)b + block_count * block_size * datatype_size, datatype_size);
+}
+
+// The kernels of the last few launches, in a ring. Streams and cards share it. If two of them get mixed up, a kernel starts at the less good end,
+// that is all.
+bool ccv_nnc_sycl_walk_back(const std::initializer_list<const void*> operands, const size_t bytes)
+{
+	enum {
+		WALK_MIN_BYTES = 1 << 20,
+		WALK_COUNT = 8
+	};
+	static std::mutex mutex;
+	static struct {
+		const void* operand;
+		bool back;
+	} walks[WALK_COUNT];
+	static unsigned int next;
+	if (bytes < WALK_MIN_BYTES)
+		return false;
+	const std::lock_guard<std::mutex> lock(mutex);
+	bool back = false;
+	for (unsigned int i = 1; i <= WALK_COUNT; i++)
+	{
+		const auto& walk = walks[(next - i) % WALK_COUNT];
+		if (walk.operand && std::find(operands.begin(), operands.end(), walk.operand) != operands.end())
+		{
+			back = !walk.back;
+			break;
+		}
+	}
+	for (const void* const operand : operands)
+		if (operand)
+			walks[next++ % WALK_COUNT] = { operand, back };
+	return back;
 }

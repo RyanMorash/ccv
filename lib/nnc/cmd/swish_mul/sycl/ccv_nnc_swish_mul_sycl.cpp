@@ -103,7 +103,7 @@ static int _ccv_nnc_swish_mul_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t
 					cp[offset[3]] = (A)((float)wp[offset[2]] * swish_mul((float)ap[offset[0]], (float)bp[offset[1]]));
 				});
 			} else
-				ccv_nnc_sycl_binary(queue, views, ap, bp, cp, swish_mul);
+				ccv_nnc_sycl_walk_binary(queue, views, ap, bp, cp, swish_mul);
 		});
 	});
 	CCV_NNC_SYCL_END(cmd)

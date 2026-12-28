@@ -16,7 +16,7 @@ static int _ccv_nnc_leaky_relu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_
 		using A = typename decltype(a_type)::type;
 		return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(b->info.datatype, [&](const auto b_type) {
 			using B = typename decltype(b_type)::type;
-			ccv_nnc_sycl_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [=](const float x) { return x < 0 ? x * negative_slope : x; });
+			ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [=](const float x) { return x < 0 ? x * negative_slope : x; });
 		});
 	});
 	CCV_NNC_SYCL_END(cmd)

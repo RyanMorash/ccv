@@ -360,6 +360,84 @@ TEST_CASE("NaN and Inf propagate")
 			}
 }
 
+// MARK - Direction
+
+// A kernel that finds its input in the L3 cache starts at the end of it, because that is where the last one stopped (ccv_nnc_sycl_walk_back). Only
+// tensors from 1 MB on are worth that, all others here are smaller. The same command twice into two outputs goes in either direction once.
+TEST_CASE("large tensors are the same from the first to the last element as the other way around")
+{
+	GUARD_ELSE_RETURN(DEVICE_COUNT > 0);
+	const ccv_nnc_tensor_param_t whole = CPU_TENSOR_NHWC(32F, 3, 259, 1284), odd = CPU_TENSOR_NHWC(32F, 3, 259, 1285), heads = CPU_TENSOR_NHWC(32F, 3, 259, 10, 128);
+	const struct {
+		const char* name;
+		ccv_nnc_cmd_t cmd;
+		int input_size;
+		ccv_nnc_tensor_param_t inputs[3];
+	} ops[] = {
+		{ "add", CMD_ADD_FORWARD(1, 0.5), 2, { whole, whole } },
+		{ "add with a tail", CMD_ADD_FORWARD(1, 1), 2, { odd, odd } },
+		{ "add bias", CMD_ADD_FORWARD(1, 1), 2, { whole, CPU_TENSOR_NHWC(32F, 1, 1, 1284) } },
+		{ "add odd bias", CMD_ADD_FORWARD(1, 1), 2, { odd, CPU_TENSOR_NHWC(32F, 1, 1, 1285) } },
+		{ "mul", CMD_MUL_FORWARD(1), 2, { odd, odd } },
+		{ "mul by token", CMD_MUL_FORWARD(1), 2, { whole, CPU_TENSOR_NHWC(32F, 3, 259, 1) } },
+		{ "scalar mul", CMD_SCALAR_MUL_FORWARD(0.3), 1, { odd } },
+		{ "cmul", CMD_CMUL_FORWARD(), 2, { heads, CPU_TENSOR_NHWC(32F, 1, 259, 1, 128) } },
+		{ "gelu", CMD_GELU_FORWARD(0), 1, { odd } },
+		{ "swish", CMD_SWISH_FORWARD(1), 1, { odd } },
+		{ "swish mul", CMD_SWISH_MUL_FORWARD(1, 1), 2, { odd, odd } },
+		{ "layer norm", CMD_LAYER_NORM_FORWARD(1e-5, 1, 2), 3, { whole, CPU_TENSOR_NHWC(32F, 1, 1, 1284), CPU_TENSOR_NHWC(32F, 1, 1, 1284) } },
+		{ "layer norm without scale and bias", CMD_LAYER_NORM_FORWARD(1e-5, 0, 2), 1, { whole } },
+		{ "rmsnorm", CMD_RMSNORM_FORWARD(1e-6, 1, 2), 2, { whole, CPU_TENSOR_NHWC(32F, 1, 1, 1284) } },
+		{ "rmsnorm of heads", CMD_RMSNORM_FORWARD(1e-6, 1, 3), 2, { heads, CPU_TENSOR_NHWC(32F, 1, 1, 1, 128) } },
+	};
+	const size_t most = ccv_nnc_tensor_count(odd);
+	float* const values = (float*)ccmalloc(sizeof(float) * (most * 4 + 1));
+	float* const random = values + most, * const results[] = { values + most * 2, values + most * 3 };
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, 1);
+	int i, j, k, n, views;
+	size_t x;
+	for (x = 0; x < most; x++)
+		random[x] = dsfmt_genrand_open_close(&dsfmt) * 4 - 2;
+	for (i = 0; i < DEVICE_COUNT; i++)
+		for (j = 0; j < 3; j++)
+			for (views = 0; views < 2; views++)
+				for (k = 0; k < sizeof(ops) / sizeof(ops[0]); k++)
+				{
+					parity_tensor_t inputs[3] = {};
+					ccv_nnc_tensor_t* input_tensors[3] = {};
+					for (n = 0; n < ops[k].input_size; n++)
+					{
+						ccv_nnc_tensor_param_t params = ops[k].inputs[n];
+						params.datatype = float_datatypes[j];
+						inputs[n] = parity_tensor_new(params, views, i);
+						input_tensors[n] = inputs[n].tensor;
+						const size_t count = ccv_nnc_tensor_count(params);
+						memcpy(values, random + (most - count) / (n + 1), sizeof(float) * count);
+						_upload(inputs[n], values, count);
+					}
+					ccv_nnc_tensor_param_t params = ops[k].inputs[0];
+					params.datatype = float_datatypes[j];
+					const size_t count = ccv_nnc_tensor_count(params);
+					for (n = 0; n < 2; n++)
+					{
+						const parity_tensor_t output = parity_tensor_new(params, views, i);
+						for (x = 0; x < count; x++)
+							values[x] = 100 + n; // An element that is left out has a different value in both.
+						_upload(output, values, count);
+						REQUIRE_EQ(ccv_nnc_cmd_exec(ops[k].cmd, ccv_nnc_no_hint, 0, input_tensors, ops[k].input_size, TENSOR_LIST(output.tensor), 0), CCV_NNC_EXEC_SUCCESS, "%s", ops[k].name);
+						_download(output, results[n], count);
+						parity_tensor_free(output);
+					}
+					for (x = 0; x < count && memcmp(results[0] + x, results[1] + x, sizeof(float)) == 0; x++)
+						;
+					REQUIRE(x == count, "%s in %s on GPU %d, views %d: element %d is %g and then %g", ops[k].name, parity_datatype_name(float_datatypes[j]), i, views, (int)x, results[0][x], results[1][x]);
+					for (n = 0; n < ops[k].input_size; n++)
+						parity_tensor_free(inputs[n]);
+				}
+	ccfree(values);
+}
+
 // MARK - The Rest of the Contract
 
 TEST_CASE("scalar mul of 32S rounds towards zero")

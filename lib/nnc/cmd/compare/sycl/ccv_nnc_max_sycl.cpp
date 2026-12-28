@@ -19,7 +19,7 @@ static int _ccv_nnc_max_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint,
 	sycl::queue& queue = ccv_nnc_stream_context_get_queue(stream_context);
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(c->info.datatype, [&](const auto type) {
 		using T = typename decltype(type)::type;
-		ccv_nnc_sycl_binary(queue, views, (const T*)a->data.u8, (const T*)b->data.u8, (T*)c->data.u8, [](const float a, const float b) { return a > b || sycl::isnan(a) ? a : b; });
+		ccv_nnc_sycl_walk_binary(queue, views, (const T*)a->data.u8, (const T*)b->data.u8, (T*)c->data.u8, [](const float a, const float b) { return a > b || sycl::isnan(a) ? a : b; });
 	});
 	CCV_NNC_SYCL_END(cmd)
 }

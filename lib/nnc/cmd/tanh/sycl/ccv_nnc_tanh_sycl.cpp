@@ -18,9 +18,9 @@ static int _ccv_nnc_tanh_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(b->info.datatype, [&](const auto b_type) {
 			using B = typename decltype(b_type)::type;
 			if (soft_cap == 1)
-				ccv_nnc_sycl_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return sycl::tanh(x); });
+				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return sycl::tanh(x); });
 			else
-				ccv_nnc_sycl_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [=](const float x) { return soft_cap * sycl::tanh(x * inv_soft_cap); });
+				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [=](const float x) { return soft_cap * sycl::tanh(x * inv_soft_cap); });
 		});
 	});
 	CCV_NNC_SYCL_END(cmd)

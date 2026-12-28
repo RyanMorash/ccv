@@ -25,7 +25,7 @@ static int _ccv_nnc_ew_unary(const ccv_nnc_tensor_view_t* const a, ccv_nnc_tenso
 	}
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(b_datatype, [&](const auto type) {
 		using T = typename decltype(type)::type;
-		ccv_nnc_sycl_unary(queue, views, (const T*)ap, (T*)bp, op);
+		ccv_nnc_sycl_walk_unary(queue, views, (const T*)ap, (T*)bp, op);
 	});
 }
 
@@ -65,7 +65,7 @@ static int _ccv_nnc_ewdiv_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hin
 	}
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(c_datatype, [&](const auto type) {
 		using T = typename decltype(type)::type;
-		ccv_nnc_sycl_binary(queue, views, (const T*)ap, (const T*)bp, (T*)cp, [](const float a, const float b) { return a / b; });
+		ccv_nnc_sycl_walk_binary(queue, views, (const T*)ap, (const T*)bp, (T*)cp, [](const float a, const float b) { return a / b; });
 	});
 	CCV_NNC_SYCL_END(cmd)
 }
