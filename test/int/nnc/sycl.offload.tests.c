@@ -373,6 +373,77 @@ TEST_CASE("commands read what was written to offloaded weights last")
 	ccv_nnc_tensor_free(b);
 }
 
+TEST_CASE("commands read what was decoded to offloaded weights last")
+{
+	enum {
+		ROWS = 1024,
+		COLS = 1280,
+		COUNT = ROWS * COLS,
+		DECODERS = 5
+	};
+	const size_t capacity = sizeof(float) * COUNT;
+	uint8_t* const code = (uint8_t*)ccmalloc(capacity);
+	int i, j, k, l;
+	for (i = 0; i < ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU); i++)
+	{
+		ccv_nnc_tensor_t* const h = _random(CPU_TENSOR_NHWC(16F, ROWS, COLS), 1);
+		ccv_nnc_tensor_t* const mapped = _offload_to(i, h);
+		REQUIRE(mapped && mapped->data.u8, "there should be system memory for this");
+		ccv_nnc_tensor_t* const x = _copy_to(i, h);
+		ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, x->info, 0);
+		ccv_nnc_tensor_t* const c = ccv_nnc_tensor_new(0, x->info, 0);
+		ccv_nnc_stream_context_t* const stream = _stream_new(i);
+		for (j = 0; j < 2; j++)
+			for (k = 0; k < DECODERS; k++)
+			{
+				ccv_nnc_stream_context_t* const s = j ? 0 : stream;
+				// This makes the copy that is out of date afterwards.
+				REQUIRE_EQ(CCV_NNC_EXEC_SUCCESS, ccv_nnc_cmd_exec(CMD_SCALAR_MUL_FORWARD(2), ccv_nnc_no_hint, 0, TENSOR_LIST(mapped), TENSOR_LIST(b), s), "SCALAR_MUL should run");
+				ccv_nnc_tensor_t* const values = _random(h->info, 2 + j * DECODERS + k);
+				size_t length;
+				if (k < 3)
+					length = ccv_nnc_palettize(values->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, COUNT, 8, 1280, code, capacity);
+				else if (k == 3)
+					length = ccv_nnc_quantize_8i_rowwise(values->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, COUNT, COLS, 0, 0, code, capacity);
+				else
+					length = ccv_nnc_quantize_8i_rowwise_x(values->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, COUNT, COLS, CCV_NNC_QX_8I_ROWWISE_Q6_K, 0, 0, 0, 0, code, capacity);
+				void* const a = cumalloc(i, length);
+				cumemcpy(a, x->info.type, code, CCV_TENSOR_CPU_MEMORY, length);
+				ccv_nnc_tensor_t* const before = _copy_back(x);
+				for (l = 0; l < 2; l++)
+				{
+					uint8_t* const output = l ? mapped->data.u8 : x->data.u8;
+					if (k == 0)
+						ccv_nnc_compat_depalettize(a, CCV_16F, length, 8, 1280, output, COUNT, s);
+					else if (k == 1)
+						ccv_nnc_depalettize(a, CCV_16F, CCV_TENSOR_GPU_MEMORY, length, 8, 1280, output, COUNT);
+					else if (k == 2)
+						ccv_nnc_compat_decode_qx(a, ccv_nnc_tensor_palettize(x->info, 8, 1280), output, s);
+					else if (k == 3)
+						ccv_nnc_compat_dequantize_8i_rowwise(a, CCV_16F, length, COLS, output, COUNT, s);
+					else
+						ccv_nnc_compat_dequantize_8i_rowwise_x_fp(a, CCV_16F, length, COLS, CCV_NNC_QX_8I_ROWWISE_Q6_K, output, COUNT, s);
+				}
+				REQUIRE_EQ(CCV_NNC_EXEC_SUCCESS, ccv_nnc_cmd_exec(CMD_SCALAR_MUL_FORWARD(2), ccv_nnc_no_hint, 0, TENSOR_LIST(mapped), TENSOR_LIST(b), s), "SCALAR_MUL should run");
+				REQUIRE_EQ(CCV_NNC_EXEC_SUCCESS, ccv_nnc_cmd_exec(CMD_SCALAR_MUL_FORWARD(2), ccv_nnc_no_hint, 0, TENSOR_LIST(x), TENSOR_LIST(c), s), "SCALAR_MUL should run");
+				ccv_nnc_stream_context_wait(stream);
+				REQUIRE(!_is_same(before, x), "decoder %d on GPU %d should write something", k, i);
+				REQUIRE(_is_same(mapped, x), "decoder %d on GPU %d should write the same to system memory", k, i);
+				REQUIRE(_is_same(b, c), "a command on GPU %d should read what decoder %d wrote %s a stream", i, k, j ? "without" : "on");
+				cufree(i, a);
+				ccv_nnc_tensor_free(before);
+				ccv_nnc_tensor_free(values);
+			}
+		ccv_nnc_stream_context_free(stream);
+		ccv_nnc_tensor_free(h);
+		ccv_nnc_tensor_free(mapped);
+		ccv_nnc_tensor_free(x);
+		ccv_nnc_tensor_free(b);
+		ccv_nnc_tensor_free(c);
+	}
+	ccfree(code);
+}
+
 TEST_CASE("move the parameters of a model to system memory")
 {
 	ccv_cnnp_model_t* const model = ccv_cnnp_dense(2048, 1, 0, 1, "dense");
