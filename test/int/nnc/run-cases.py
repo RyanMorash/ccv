@@ -10,16 +10,30 @@ run-cases.py -b results.tsv                   compares with an earlier -o, and f
 ABSENT is a case that is in the source but not in the binary, such as the ones inside #ifdef HAVE_MPS. The exit code is 1 if a case
 failed, crashed or timed out (with -b, if it passed before and doesn't now).
 """
-import argparse, collections, concurrent.futures, os, re, subprocess, sys
+import argparse, collections, concurrent.futures, os, re, struct, subprocess, sys
 
 ALONE = ("sycl.runtime.tests",) # These fill the GPU memory and measure time, nothing else can run then.
 HERE = os.path.dirname(os.path.abspath(__file__))
-CASE = re.compile(r'^\s*(?:TEST|PARITY)_CASE\(\s*"((?:[^"\\]|\\.)*)"', re.M)
+CASE = re.compile(r'^\s*\w+_CASE\(\s*"((?:[^"\\]|\\.)*)"', re.M) # TEST_CASE, and the macros that make one, such as PARITY_CASE.
 
 def cases_of(name):
 	with open(os.path.join(HERE, name + ".c"), encoding="utf-8", errors="replace") as f:
 		source = f.read()
 	return [re.sub(r"\\(.)", r"\1", m.group(1)) for m in CASE.finditer(source)]
+
+def count_of(name):
+	"""How many cases the binary has, in the same way as main() in case_main.h finds out. None if this is not a 64-bit ELF file."""
+	with open(os.path.join(HERE, name), "rb") as f:
+		header = f.read(64)
+		if header[:6] != b"\x7fELF\x02\x01":
+			return None
+		offset, (size, count, names) = struct.unpack_from("<Q", header, 40)[0], struct.unpack_from("<3H", header, 58)
+		f.seek(offset)
+		sections = [struct.unpack_from("<I20xQQ", f.read(size)) for _ in range(count)]
+		f.seek(sections[names][1])
+		strings = f.read(sections[names][2])
+	sizes = {strings[start:strings.index(b"\0", start)]: section_size for start, _, section_size in sections}
+	return sizes.get(b"case_data", 0) // sizes[b"case_data_probe"] if b"case_data_probe" in sizes else None
 
 def run(job):
 	name, case, timeout = job
@@ -74,6 +88,10 @@ def main():
 		if result not in quiet:
 			print("%s: %s: %s: %s" % (result, name, case, detail[:240]))
 	print("total: " + (", ".join("%d %s" % (count, result) for result, count in sorted(collections.Counter(row[2] for row in rows).items())) or "no case"))
+	for name in names if not args.match else ():
+		listed, count = sum(table[name].values()) - table[name]["ABSENT"], count_of(name)
+		if count is not None and count != listed:
+			print("%s: the binary has %d cases, %d of them were run. The names of the others are made by a macro, or the binary is not up to date" % (name, count, listed))
 	if args.baseline:
 		with open(args.baseline, encoding="utf-8") as f:
 			before = {tuple(line.split("\t")[:2]): line.split("\t")[2] for line in f.read().splitlines()[1:]}
