@@ -70,9 +70,12 @@ An allocation is refused rather than paged to system memory, that is around 70 t
 
 * Allocating and freeing a block takes the driver 0.1 to 0.3 ms, and one image makes thousands of these. ``cufree`` waits until no kernel uses the block any more, then puts it into a pool, and ``cumalloc`` takes it from there for about the same size. The pool counts as free memory everywhere, goes back to the driver before an allocation is refused, has at most an eighth of the GPU, and takes nothing while less than an eighth of the GPU is free. A block that nobody took for 10 seconds goes back as well. For other processes the pool is memory in use.
 * Some weights have to be prepared before a command can use them: palettes and the packed 8-bit formats are decoded, and convolutions want the layout of oneDNN. The result stays on the GPU, up to a third of it, such that the next step doesn't do this again. It counts as free memory, goes away before an allocation is refused, or after 30 seconds without use, and whatever writes to the weights makes it invalid. For other processes this is memory in use, too.
+* Weights that stay in system memory (``CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND`` or the ones that don't fit) also go into a pool when they are freed. The driver wants pages of 4 MiB for them, and to have enough of these, the kernel drops the page cache: 30 GiB for a model with 6 GiB were seen, and then the next request reads the model from the disk again. The pool takes at most half of the memory that would be free without it, and gives it back after 5 minutes without use (``CCV_SYCL_OFFLOAD_POOL_SECONDS``), before an allocation is refused, or as soon as less than 4 GiB are available on the machine.
 * The driver has a cache of its own, but only if the process sees a single GPU. It keeps up to 8% of the memory for 10 seconds after it was freed, says that it is in use, and has no call to get it back. ccv turns it off when the program starts, with ``NEOReadDebugKeys=1`` and ``ExperimentalEnableDeviceAllocationCache=0``, unless these variables are set already. If the driver keeps memory nevertheless, an allocation that needs it waits for it.
 
 ``ZE_AFFINITY_MASK`` chooses the GPUs that a process can see: with ``0``, there is only the first one, and with ``1`` only the second one, which then is GPU 0. A process that can see a GPU has a few MiB on it, also if it doesn't use it. Other than that, the mask changes neither speed nor memory: requests take the same time within 1%, and need the same memory within 1%. This was different before there was the pool: with one visible GPU, the cache of the driver made requests 2 to 10% faster, and they needed 0.5 to 1.5 GiB more.
+
+Weights reach the GPU through two staging buffers of 16 MiB. Up to 4 threads fill them, from memory or from a file, at 25 GB/s for tensors of 24 MiB and more if the file is in the page cache. That is what PCIe 5.0 x8 can take. One thread does it alone for a mapped file that has to come from the disk, since the kernel reads ahead best for a single reader. The 3 additional threads end after a second without work.
 
 What fails for lack of memory makes a lot of other commands fail. Only the first 3 of these lines are printed, then the 10th, the 100th and so on, until nothing has failed for 10 seconds.
 
@@ -85,10 +88,11 @@ Variable                               Default    What it does
 ``CCV_SYCL_RESERVED_MEMORY_MB``        256        GPU memory that is never allocated
 ``CCV_SYCL_ACTIVATION_MEMORY_MB``      3072       GPU memory that weights leave free, the others go to system memory
 ``CCV_SYCL_OFFLOAD_MEMORY_MB``         1024       GPU memory for copies of the weights in system memory
+``CCV_SYCL_OFFLOAD_POOL_SECONDS``      300        How long system memory of weights is kept after it was freed, for the next ones
 ``CCV_SYCL_POOL_MEMORY_MB``            unset      GPU memory that is kept after it was freed, for the next allocations. Unset:
                                                   an eighth of the GPU, 0: none
-``CCV_SYCL_WEIGHT_CACHE_MEMORY_MB``    unset      GPU memory for weights that are prepared for a command. Unset: a third of the
-                                                  GPU, 0: none
+``CCV_SYCL_WEIGHT_CACHE_MEMORY_MB``    unset      GPU memory for weights that are prepared for a command, and used so often that
+                                                  it is worth it. Unset: at most a third of the GPU, 0: none
 ``CCV_SYCL_GEMM_INT8_ACTIVATIONS``     unset      Large multiplications with 8-bit weights use 8-bit activations. Unset: not
                                                   if there are fewer output than input channels, unless the weights are
                                                   rotated (``CCV_NNC_QX_8I_ROWWISE_HADAMARD_256``), 0: never, 1: always

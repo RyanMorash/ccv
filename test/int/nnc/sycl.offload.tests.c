@@ -8,7 +8,9 @@
 #include <nnc/gpu/ccv_nnc_compat.h>
 #include <3rdparty/dsfmt/dSFMT.h>
 #include <3rdparty/sqlite3/sqlite3.h>
+#include <dirent.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 // Weights in managed memory: they are in system memory, and commands read them from a copy on the GPU. There is only space for a few
@@ -20,6 +22,7 @@ __attribute__((constructor)) static void _offload_memory(void)
 {
 	setenv("CCV_SYCL_OFFLOAD_MEMORY_MB", "64", 1);
 	setenv("CCV_SYCL_ACTIVATION_MEMORY_MB", "1000000", 1); // No weights fit, unless they are small.
+	setenv("CCV_SYCL_OFFLOAD_POOL_SECONDS", "3", 1);
 }
 
 TEST_SETUP()
@@ -281,6 +284,122 @@ TEST_CASE("freed weights and their copies are not used for the next ones")
 	ccv_nnc_tensor_free(a);
 	ccv_nnc_tensor_free(b);
 	ccv_nnc_tensor_free(c);
+}
+
+// How much system memory this process has for the GPUs, -1 if the kernel doesn't tell.
+static int64_t _system_memory(void)
+{
+	DIR* const dir = opendir("/proc/self/fdinfo");
+	if (!dir)
+		return -1;
+	int64_t total = -1;
+	const struct dirent* entry;
+	while ((entry = readdir(dir)))
+	{
+		char path[300];
+		snprintf(path, sizeof(path), "/proc/self/fdinfo/%s", entry->d_name);
+		FILE* const file = fopen(path, "r");
+		if (!file)
+			continue;
+		char line[256];
+		unsigned long long value;
+		char unit[8];
+		while (fgets(line, sizeof(line), file))
+		{
+			unit[0] = 0;
+			if (sscanf(line, "drm-total-gtt: %llu %7s", &value, unit) >= 1)
+				total = ccv_max(total, 0) + ((int64_t)value << (strcmp(unit, "MiB") == 0 ? 20 : strcmp(unit, "KiB") == 0 ? 10 : 0));
+		}
+		fclose(file);
+	}
+	closedir(dir);
+	return total;
+}
+
+TEST_CASE("freed system memory is used again, and an idle process keeps nothing")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	const size_t mb = 1024 * 1024;
+	int i;
+	for (i = 0; i < device_count; i++)
+	{
+		void* const a = cumallocmanaged(i, 200 * mb);
+		REQUIRE(a, "there should be system memory for this");
+		cufree(i, a);
+		void* const b = cumallocmanaged(i, 200 * mb - 12345);
+		REQUIRE(b == a, "should be the same block");
+		void* const c = cumallocmanaged(i, 200 * mb);
+		REQUIRE(c && c != b, "the block is in use");
+		cufree(i, b);
+		void* const d = cumallocmanaged(i, 100 * mb);
+		REQUIRE(d && d != b, "should not waste a large block");
+		cufree(i, c);
+		cufree(i, d);
+	}
+	int64_t size = _system_memory();
+	if (size < 0)
+		return;
+	REQUIRE(size >= device_count * 500 * (int64_t)mb, "should keep the blocks for a while, has %d MiB", (int)(size >> 20));
+	// The staging buffers stay, and a little that the driver needs.
+	for (i = 0; i < 150 && size >= device_count * 100 * (int64_t)mb; i++)
+	{
+		const struct timespec duration = { .tv_nsec = 100000000 };
+		nanosleep(&duration, 0);
+		size = _system_memory();
+	}
+	REQUIRE(size < device_count * 100 * (int64_t)mb, "should give everything back in the end, still has %d MiB", (int)(size >> 20));
+}
+
+TEST_CASE("freed system memory only gets new values after the GPU has read the old ones")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	enum { COUNT = 10 * 1024 * 1024, BUSY_COUNT = 32 * 1024 * 1024 };
+	const size_t size = sizeof(float) * COUNT;
+	int i, j, k;
+	for (i = 0; i < device_count; i++)
+	{
+		const ccv_nnc_tensor_param_t params = _gpu(i, CPU_TENSOR_NHWC(32F, COUNT));
+		ccv_nnc_tensor_t* const busy = ccv_nnc_tensor_new(0, _gpu(i, CPU_TENSOR_NHWC(32F, BUSY_COUNT)), 0);
+		ccv_nnc_cmd_exec(CMD_SET_FORWARD(1), ccv_nnc_no_hint, 0, TENSOR_LIST(), TENSOR_LIST(busy), 0);
+		ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_stream_context_t* const stream = _stream_new(i);
+		// There is no space for copies of both: the second one is only copied when the GPU doesn't need the first one any more.
+		float* const first = (float*)cumallocmanaged(i, size);
+		float* w = (float*)cumallocmanaged(i, size);
+		REQUIRE(first && w, "there should be system memory for this");
+		for (k = 0; k < COUNT; k++)
+			first[k] = -1, w[k] = k % 1000;
+		for (j = 0; j < 4; j++)
+		{
+			int failed = 0;
+			for (k = 0; k < 60; k++)
+				failed += ccv_nnc_cmd_exec(CMD_SCALAR_MUL_FORWARD(1), ccv_nnc_no_hint, 0, TENSOR_LIST(busy), TENSOR_LIST(busy), stream) != CCV_NNC_EXEC_SUCCESS;
+			ccv_nnc_tensor_t first_tensor = ccv_nnc_tensor(first, params, 0);
+			ccv_nnc_tensor_t w_tensor = ccv_nnc_tensor(w, params, 0);
+			failed += ccv_nnc_cmd_exec(CMD_SCALAR_MUL_FORWARD(2), ccv_nnc_no_hint, 0, TENSOR_LIST(&first_tensor), TENSOR_LIST(b), stream) != CCV_NNC_EXEC_SUCCESS;
+			failed += ccv_nnc_cmd_exec(CMD_SCALAR_MUL_FORWARD(2), ccv_nnc_no_hint, 0, TENSOR_LIST(&w_tensor), TENSOR_LIST(b), stream) != CCV_NNC_EXEC_SUCCESS;
+			cufree(i, w);
+			float* const next = (float*)cumallocmanaged(i, size);
+			REQUIRE(next == w, "should be the same block");
+			for (k = 0; k < COUNT; k++) // This is host memory, thus, nothing else makes this wait for the GPU.
+				next[k] = k % 1000 + (j + 1) * 1000;
+			ccv_nnc_stream_context_wait(stream);
+			REQUIRE_EQ(failed, 0, "all commands should run on GPU %d", i);
+			ccv_nnc_tensor_t* const hb = _copy_back(b);
+			int wrong = 0;
+			for (k = 0; k < COUNT; k++)
+				wrong += hb->data.f32[k] != 2 * (k % 1000 + j * 1000);
+			ccv_nnc_tensor_free(hb);
+			REQUIRE_EQ(wrong, 0, "the command on GPU %d should read what was there before it was freed", i);
+		}
+		cufree(i, w);
+		cufree(i, first);
+		ccv_nnc_stream_context_free(stream);
+		ccv_nnc_tensor_free(b);
+		ccv_nnc_tensor_free(busy);
+	}
 }
 
 TEST_CASE("views of the same offloaded tensor, and rows out of a large one")

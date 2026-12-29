@@ -546,9 +546,11 @@ TEST_CASE("convolution refuses a part of quantized weights")
 	ccv_nnc_tensor_free(b);
 }
 
-// The backend keeps the weights in the layout that oneDNN prefers (see "Weight Cache" in ccv_nnc_compat_sycl.cpp), from the second command
-// on that uses them. Nobody tells it when they change. Whatever was done to the weights, commands have to use what is there now.
+// The backend keeps the weights in the layout that oneDNN prefers (see "Weight Cache" in ccv_nnc_compat_sycl.cpp). If it is eager, it does so
+// from the second command on that uses them, however long that takes. Nobody tells it when they change. Whatever was done to the weights,
+// commands have to use what is there now.
 void ccv_nnc_sycl_weight_cache_info(const int device_id, size_t* const size, size_t* const hit_count, size_t* const new_count);
+void ccv_nnc_sycl_weight_cache_set_eager(const int is_eager);
 
 enum {
 	CONV_WRITE_CUMEMCPY,
@@ -594,6 +596,7 @@ TEST_CASE("convolution with weights that change")
 	enum { RUNS = 3 };
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	GUARD_ELSE_RETURN(device_count > 0);
+	ccv_nnc_sycl_weight_cache_set_eager(1);
 	int d, r, i, j, k, round;
 	for (d = 0; d < device_count; d++)
 	{
@@ -772,6 +775,7 @@ TEST_CASE("convolution with weights that change")
 			{ REQUIRE(hit_count - last_hit_count >= CONV_WRITE_COUNT, "weights should be kept, otherwise this doesn't test it, there were %d", (int)(hit_count - last_hit_count)); }
 		ccv_nnc_stream_context_free(stream);
 	}
+	ccv_nnc_sycl_weight_cache_set_eager(0);
 }
 
 #include "case_main.h"

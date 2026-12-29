@@ -961,9 +961,11 @@ TEST_CASE("gemm refuses formats that it doesn't support")
 
 // MARK - Weights that are kept
 
-// The backend keeps what it prepared of the weights (see "Weight Cache" in ccv_nnc_compat_sycl.cpp), from the second command on that uses
-// them. Nobody tells it when they change. Whatever was done to the weights, commands have to use what is there now.
+// The backend keeps what it prepared of the weights (see "Weight Cache" in ccv_nnc_compat_sycl.cpp). If it is eager, it does so from the
+// second command on that uses them, however long that takes. Nobody tells it when they change. Whatever was done to the weights, commands
+// have to use what is there now.
 void ccv_nnc_sycl_weight_cache_info(const int device_id, size_t* const size, size_t* const hit_count, size_t* const new_count);
+void ccv_nnc_sycl_weight_cache_set_eager(const int is_eager);
 
 static ccv_nnc_tensor_t* _quantized_weights(const int is_palette, const int format, const int n, const int k, const uint32_t seed)
 {
@@ -1037,6 +1039,7 @@ TEST_CASE("gemm with quantized weights that change")
 	enum { M = 300, N = 512, K = 1024, RUNS = 3 };
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	GUARD_ELSE_RETURN(device_count > 0);
+	ccv_nnc_sycl_weight_cache_set_eager(1);
 	int f, i, j, k, round;
 	for (i = 0; i < device_count; i++)
 	{
@@ -1168,6 +1171,7 @@ TEST_CASE("gemm with quantized weights that change")
 		ccv_nnc_tensor_free(ha);
 		ccv_nnc_tensor_free(a);
 	}
+	ccv_nnc_sycl_weight_cache_set_eager(0);
 }
 
 TEST_CASE("the same quantized weights, with and without rotation")
@@ -1177,6 +1181,7 @@ TEST_CASE("the same quantized weights, with and without rotation")
 	// the codes (transposed weights) or the values.
 	enum { M = 300, N = 512, K = 1024, USES = 4, ROUNDS = 4 };
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	ccv_nnc_sycl_weight_cache_set_eager(1);
 	int i, j, round;
 	for (i = 0; i < device_count; i++)
 	{
@@ -1237,6 +1242,7 @@ TEST_CASE("the same quantized weights, with and without rotation")
 		ccv_nnc_tensor_free(w);
 		ccv_nnc_tensor_free(hw);
 	}
+	ccv_nnc_sycl_weight_cache_set_eager(0);
 }
 
 TEST_CASE("gemm with quantized weights that are offloaded, and change")
@@ -1244,6 +1250,7 @@ TEST_CASE("gemm with quantized weights that are offloaded, and change")
 	enum { M = 300, N = 2048, K = 1024, RUNS = 3 }; // Weights below 1 MiB are never offloaded.
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	GUARD_ELSE_RETURN(device_count > 0);
+	ccv_nnc_sycl_weight_cache_set_eager(1);
 	int i, j, k, round;
 	for (i = 0; i < 2 * device_count; i++)
 	{
@@ -1311,6 +1318,7 @@ TEST_CASE("gemm with quantized weights that are offloaded, and change")
 		ccv_nnc_tensor_free(ha);
 		ccv_nnc_tensor_free(a);
 	}
+	ccv_nnc_sycl_weight_cache_set_eager(0);
 }
 
 typedef struct {
@@ -1359,6 +1367,7 @@ TEST_CASE("threads that share quantized weights, and free their own")
 {
 	enum { THREADS = 4, M = 64, N = 1024, K = 1024 };
 	GUARD_ELSE_RETURN(ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU) > 0);
+	ccv_nnc_sycl_weight_cache_set_eager(1);
 	int i, round, failed = 0;
 	dsfmt_t dsfmt;
 	dsfmt_init_gen_rand(&dsfmt, 1);
@@ -1404,6 +1413,7 @@ TEST_CASE("threads that share quantized weights, and free their own")
 	ccv_nnc_tensor_free(w);
 	ccv_nnc_tensor_free(ha);
 	ccv_nnc_tensor_free(a);
+	ccv_nnc_sycl_weight_cache_set_eager(0);
 }
 
 #include "case_main.h"

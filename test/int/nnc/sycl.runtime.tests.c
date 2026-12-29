@@ -10,11 +10,13 @@
 #include <nnc/gpu/ccv_nnc_compat.h>
 #include <3rdparty/dsfmt/dSFMT.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -358,7 +360,8 @@ TEST_CASE("a freed block is used again after the kernels that use it, and an idl
 {
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	GUARD_ELSE_RETURN(device_count > 0);
-	uint8_t* const h = (uint8_t*)ccmalloc(MB);
+	uint8_t* const h = (uint8_t*)cuhostalloc(MB);
+	REQUIRE(h, "should be able to allocate");
 	const size_t size = BUSY_COUNT * sizeof(float);
 	int i, j;
 	for (i = 0; i < device_count; i++)
@@ -374,9 +377,11 @@ TEST_CASE("a freed block is used again after the kernels that use it, and an idl
 		REQUIRE(c && c != a, "should not waste a large block");
 		cufree(i, c);
 		ccv_nnc_stream_context_t* const stream = _stream_new(i);
+		ccv_nnc_stream_context_t* const other = _stream_new(i);
 		const busy_t busy = _busy_new(i, 1);
 		for (j = 0; j < 5; j++)
 		{
+			_fill(h, MB, j);
 			void* const old = cumalloc(i, size);
 			REQUIRE(old, "should have memory");
 			_busy_run((busy_t){
@@ -387,9 +392,10 @@ TEST_CASE("a freed block is used again after the kernels that use it, and an idl
 			cufree(i, old); // The kernels still write to it.
 			void* const ptr = cumalloc(i, size);
 			REQUIRE(ptr == old, "should be the same block");
-			_fill(h, MB, j);
-			cumemcpy(ptr, GPU(i), h, CCV_TENSOR_CPU_MEMORY, MB);
-			cumemcpy((uint8_t*)ptr + size - MB, GPU(i), h, CCV_TENSOR_CPU_MEMORY, MB);
+			// Copies from pinned memory on another stream don't wait for these kernels. cumemcpy does, and other kernels run after them too.
+			REQUIRE_EQ(_transfer(ptr, GPU(i), h, CCV_TENSOR_CPU_MEMORY, MB, other), CCV_NNC_EXEC_SUCCESS, "should copy");
+			REQUIRE_EQ(_transfer((uint8_t*)ptr + size - MB, GPU(i), h, CCV_TENSOR_CPU_MEMORY, MB, other), CCV_NNC_EXEC_SUCCESS, "should copy");
+			ccv_nnc_stream_context_wait(other);
 			ccv_nnc_stream_context_wait(stream);
 			memset(h, 0, MB);
 			cumemcpy(h, CCV_TENSOR_CPU_MEMORY, ptr, GPU(i), MB);
@@ -401,8 +407,9 @@ TEST_CASE("a freed block is used again after the kernels that use it, and an idl
 		}
 		_busy_free(busy);
 		ccv_nnc_stream_context_free(stream);
+		ccv_nnc_stream_context_free(other);
 	}
-	ccfree(h);
+	cuhostfree(h);
 	const int64_t before = _vram(getpid());
 	if (before < 0)
 		return;
@@ -594,7 +601,7 @@ TEST_CASE("copy all sizes and alignments, and the memory can be reused after the
 {
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	GUARD_ELSE_RETURN(device_count > 0);
-	const size_t sizes[] = { 1, 3, 127, 128, 4096, 65537, MB, 16 * MB - 1, 16 * MB, 16 * MB + 1, 32 * MB + 5, 64 * MB, 256 * MB };
+	const size_t sizes[] = { 1, 3, 127, 128, 4096, 65537, MB / 2 + 1, MB, 2 * MB - 1, 2 * MB + 1, 16 * MB - 1, 16 * MB, 16 * MB + 1, 32 * MB + 5, 64 * MB, 256 * MB };
 	const size_t offsets[] = { 0, 1, 64, 4100 };
 	const size_t capacity = 256 * MB + 8192;
 	uint8_t* pageable;
@@ -638,6 +645,48 @@ TEST_CASE("copy all sizes and alignments, and the memory can be reused after the
 	cuhostfree(pinned);
 	free(registered);
 	free(pageable);
+}
+
+TEST_CASE("a copy from memory that is not pinned while another stream keeps the bus busy")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	// This goes through the staging buffers several times. The next part of it can only go there after the GPU has copied the one before, and
+	// here, the GPU is late.
+	const size_t size = 128 * MB;
+	uint8_t* const pinned = (uint8_t*)cuhostalloc(size);
+	REQUIRE(pinned, "should be able to allocate");
+	memset(pinned, 1, size);
+	uint8_t* const h = (uint8_t*)ccmalloc(size);
+	uint8_t* const c = (uint8_t*)ccmalloc(size);
+	int i, j, k;
+	for (i = 0; i < device_count; i++)
+	{
+		void* const a = cumalloc(i, size);
+		void* const b = cumalloc(i, size);
+		REQUIRE(a && b, "should be able to allocate");
+		ccv_nnc_stream_context_t* const stream = _stream_new(i);
+		ccv_nnc_stream_context_t* const other = _stream_new(i);
+		for (j = 0; j < 3; j++)
+		{
+			_fill(h, size, i * 10 + j);
+			for (k = 0; k < 10; k++)
+				REQUIRE_EQ(_transfer(b, GPU(i), pinned, CCV_TENSOR_CPU_MEMORY, size, other), CCV_NNC_EXEC_SUCCESS, "should copy");
+			REQUIRE_EQ(_transfer(a, GPU(i), h, CCV_TENSOR_CPU_MEMORY, size, stream), CCV_NNC_EXEC_SUCCESS, "should copy");
+			ccv_nnc_stream_context_wait(stream);
+			ccv_nnc_stream_context_wait(other);
+			memset(c, 0, size);
+			cumemcpy(c, CCV_TENSOR_CPU_MEMORY, a, GPU(i), size);
+			REQUIRE(_check(c, size, i * 10 + j), "GPU %d should have what was there when the copy started", i);
+		}
+		ccv_nnc_stream_context_free(stream);
+		ccv_nnc_stream_context_free(other);
+		cufree(i, a);
+		cufree(i, b);
+	}
+	ccfree(h);
+	ccfree(c);
+	cuhostfree(pinned);
 }
 
 TEST_CASE("a copy from memory that is pinned only at both ends doesn't read it later")
@@ -731,13 +780,137 @@ TEST_CASE("read a file to a GPU")
 		for (j = 0; j < 123; j++)
 			padding |= h[size + j];
 		REQUIRE_EQ(padding, 0, "should be zero after the end of the file");
+		// More than padding is missing, in the last parts and in the ones after these.
+		cufileread(fd, offset + 32 * MB, a, size);
+		cumemcpy(h, CCV_TENSOR_CPU_MEMORY, a, GPU(i), size);
+		size_t k;
+		for (k = 0; k < size && h[k] == 0xff; k++)
+			;
+		REQUIRE_EQ(k, size, "should be NaN if the file is too short");
 		cufree(i, a);
 	}
 	memset(h, 0xff, size);
 	cufileread(fd, offset, h, size);
 	REQUIRE(_check(h, size, 11), "should read to host memory too");
+	// What is read piece by piece can end with a piece that is smaller than the padding. All of it can be missing, and some of the one before.
+	const size_t end = 16 * MB + 68;
+	const int missing[] = { 1, 68, 127, 128, 134, 195 };
+	uint8_t* const c = (uint8_t*)ccmalloc(end);
+	int j;
+	for (i = -1; i < device_count; i++) // -1 is host memory.
+	{
+		void* const a = i >= 0 ? cumalloc(i, end) : c;
+		for (j = 0; j < sizeof(missing) / sizeof(missing[0]); j++)
+		{
+			const size_t start = size - (end - missing[j]);
+			memset(c, 0x55, end);
+			cufileread(fd, offset + start, a, end);
+			if (i >= 0)
+				cumemcpy(c, CCV_TENSOR_CPU_MEMORY, a, GPU(i), end);
+			size_t k;
+			if (missing[j] < 128)
+			{
+				REQUIRE(memcmp(c, h + start, end - missing[j]) == 0, "should be the content of the file, without the last %d bytes on GPU %d", missing[j], i);
+				for (k = end - missing[j]; k < end && c[k] == 0; k++)
+					;
+				REQUIRE_EQ(k, end, "should be zero after the end of the file, for %d bytes on GPU %d", missing[j], i);
+			} else {
+				for (k = 0; k < end && c[k] == 0xff; k++)
+					;
+				REQUIRE_EQ(k, end, "should be NaN if %d bytes are missing on GPU %d", missing[j], i);
+			}
+		}
+		if (i >= 0)
+			cufree(i, a);
+	}
+	ccfree(c);
 	close(fd);
 	ccfree(h);
+}
+
+#define LOAD_SIZE (64 * MB)
+typedef struct {
+	int device;
+	int fd; // It has the same as the memory.
+	const uint8_t* data;
+	const uint8_t* mapped; // The same file. The kernel has to read it again and again.
+	int failed;
+} load_worker_t;
+
+static void* _load_worker(void* const context)
+{
+	load_worker_t* const worker = (load_worker_t*)context;
+	uint8_t* const h = (uint8_t*)ccmalloc(LOAD_SIZE);
+	uint8_t* const a = (uint8_t*)cumalloc(worker->device, LOAD_SIZE);
+	int i, j;
+	for (i = 0; i < 24; i++)
+	{
+		const size_t offset = i * 4096;
+		const size_t size = (i * 5 % 24 + 1) * MB + i * 1000;
+		for (j = 0; j < 3; j++)
+		{
+			if (j == 0)
+				cumemcpy(a, GPU(worker->device), worker->data + offset, CCV_TENSOR_CPU_MEMORY, size);
+			else if (j == 1)
+				cufileread(worker->fd, offset, a, size);
+			else {
+				posix_fadvise(worker->fd, 0, 0, POSIX_FADV_DONTNEED);
+				cumemcpy(a, GPU(worker->device), worker->mapped + offset, CCV_TENSOR_CPU_MEMORY, size);
+			}
+			memset(h, 0, size);
+			cumemcpy(h, CCV_TENSOR_CPU_MEMORY, a, GPU(worker->device), size);
+			if (memcmp(h, worker->data + offset, size) != 0)
+				++worker->failed;
+			memset(h, 0, size); // The next one has to write all of it.
+			cumemcpy(a, GPU(worker->device), h, CCV_TENSOR_CPU_MEMORY, size);
+		}
+	}
+	cufree(worker->device, a);
+	ccfree(h);
+	return 0;
+}
+
+TEST_CASE("several threads load from memory and from a file at the same time")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	uint8_t* const data = (uint8_t*)ccmalloc(LOAD_SIZE);
+	_fill(data, LOAD_SIZE, 5);
+	char path[] = "/tmp/sycl.runtime.tests.XXXXXX";
+	const int fd = mkstemp(path);
+	REQUIRE(fd >= 0, "should be able to create a file");
+	unlink(path);
+	size_t written = 0;
+	while (written < LOAD_SIZE)
+	{
+		const ssize_t ret = pwrite(fd, data + written, LOAD_SIZE - written, written);
+		REQUIRE(ret > 0, "should be able to write the file");
+		written += ret;
+	}
+	fsync(fd); // Only what is on the disk can leave the page cache.
+	uint8_t* const mapped = (uint8_t*)mmap(0, LOAD_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+	REQUIRE(mapped != MAP_FAILED, "should be able to map the file");
+	load_worker_t workers[6];
+	pthread_t threads[6];
+	int i;
+	for (i = 0; i < 6; i++)
+	{
+		workers[i] = (load_worker_t){
+			.device = i % device_count,
+			.fd = fd,
+			.data = data,
+			.mapped = mapped
+		};
+		pthread_create(threads + i, 0, _load_worker, workers + i);
+	}
+	for (i = 0; i < 6; i++)
+	{
+		pthread_join(threads[i], 0);
+		REQUIRE_EQ(workers[i].failed, 0, "thread %d should get what it asked for", i);
+	}
+	munmap(mapped, LOAD_SIZE);
+	close(fd);
+	ccfree(data);
 }
 
 TEST_CASE("commands on a stream are asynchronous and in order")
@@ -1938,6 +2111,7 @@ TEST_CASE("decode a quantized tensor by its parameters on a stream")
 
 // What commands prepared of the weights is kept (see "Weight Cache" in ccv_nnc_compat_sycl.cpp), as long as nobody else needs the memory.
 void ccv_nnc_sycl_weight_cache_info(const int device_id, size_t* const size, size_t* const hit_count, size_t* const new_count);
+void ccv_nnc_sycl_weight_cache_set_eager(const int is_eager);
 
 enum {
 	KEPT_COUNT = 16, // 28 MiB each.
@@ -1996,11 +2170,112 @@ static void* _kept_worker(void* const context)
 	return 0;
 }
 
+#define TAKER_SIZE (128 * MB) // What the kept weights are in is as large as this.
+typedef struct {
+	int device;
+	uint8_t* pinned;
+	volatile int is_started;
+	int failed;
+} taker_t;
+
+// Takes the memory of the kept weights as soon as it is free, and writes to it. These copies don't wait for the kernels of other streams.
+static void* _taker(void* const context)
+{
+	taker_t* const taker = (taker_t*)context;
+	ccv_nnc_stream_context_t* const stream = _stream_new(taker->device);
+	void* blocks[8];
+	int i;
+	while (!taker->is_started)
+		usleep(100);
+	for (i = 0; i < 8; i++)
+	{
+		usleep(2000);
+		blocks[i] = cumalloc(taker->device, TAKER_SIZE);
+		if (blocks[i])
+			taker->failed += _transfer(blocks[i], GPU(taker->device), taker->pinned, CCV_TENSOR_CPU_MEMORY, TAKER_SIZE, stream) != CCV_NNC_EXEC_SUCCESS;
+	}
+	ccv_nnc_stream_context_wait(stream);
+	ccv_nnc_stream_context_free(stream);
+	for (i = 0; i < 8; i++)
+		cufree(taker->device, blocks[i]);
+	return 0;
+}
+
+TEST_CASE("the memory of kept weights is only used again after the kernels that read them")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	const int is_default = !getenv("CCV_SYCL_WEIGHT_CACHE_MEMORY_MB");
+	ccv_nnc_sycl_weight_cache_set_eager(1);
+	uint8_t* const pinned = (uint8_t*)cuhostalloc(TAKER_SIZE);
+	REQUIRE(pinned, "should be able to allocate");
+	int i, j, k;
+	for (i = 0; i < TAKER_SIZE / 2; i++)
+		((uint16_t*)pinned)[i] = 0x5640; // 100 in half precision.
+	const ccv_nnc_cmd_t cmd = CMD_CONVOLUTION_FORWARD(1, KEPT_CHANNELS, 3, 3, KEPT_CHANNELS);
+	for (i = 0; i < device_count; i++)
+	{
+		ccv_nnc_tensor_param_t params = CPU_TENSOR_NHWC(16F, 1, 8, 8, KEPT_CHANNELS);
+		params.type = GPU(i);
+		ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_tensor_t* const c = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_cmd_exec(CMD_SET_FORWARD(1), ccv_nnc_no_hint, 0, TENSOR_LIST(), TENSOR_LIST(a), 0);
+		const size_t size = ccv_nnc_tensor_data_size_without_padding(params);
+		uint8_t* const hb = (uint8_t*)ccmalloc(size);
+		uint8_t* const hc = (uint8_t*)ccmalloc(size);
+		params = CPU_TENSOR_NCHW(16F, KEPT_CHANNELS, KEPT_CHANNELS, 3, 3);
+		params.type = GPU(i);
+		ccv_nnc_stream_context_t* const stream = _stream_new(i);
+		const busy_t busy = _busy_new(i, 1);
+		for (j = 0; j < 3; j++)
+		{
+			ccv_nnc_tensor_t* const w = ccv_nnc_tensor_new(0, params, 0);
+			ccv_nnc_cmd_exec(CMD_SET_FORWARD(0.001 * (j + 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(), TENSOR_LIST(w), 0);
+			int failed = 0;
+			for (k = 0; k < 3; k++)
+				failed += ccv_nnc_cmd_exec(cmd, HINT((1, 1), (1, 1)), 0, TENSOR_LIST(a, w), TENSOR_LIST(b), stream) != CCV_NNC_EXEC_SUCCESS;
+			ccv_nnc_stream_context_wait(stream);
+			taker_t taker = {
+				.device = i,
+				.pinned = pinned
+			};
+			pthread_t thread;
+			pthread_create(&thread, 0, _taker, &taker);
+			size_t kept_size, hit_count, last_hit_count, new_count;
+			ccv_nnc_sycl_weight_cache_info(i, &kept_size, &last_hit_count, &new_count);
+			_busy_run(busy, stream, 100);
+			failed += ccv_nnc_cmd_exec(cmd, HINT((1, 1), (1, 1)), 0, TENSOR_LIST(a, w), TENSOR_LIST(c), stream) != CCV_NNC_EXEC_SUCCESS;
+			ccv_nnc_sycl_weight_cache_info(i, &kept_size, &hit_count, &new_count);
+			taker.is_started = 1;
+			ccv_nnc_tensor_free(w); // The kernel didn't even start.
+			pthread_join(thread, 0);
+			ccv_nnc_stream_context_wait(stream);
+			REQUIRE_EQ(failed + taker.failed, 0, "all commands should run on GPU %d", i);
+			if (is_default)
+				{ REQUIRE_EQ((int)(hit_count - last_hit_count), 1, "should use the weights that are kept on GPU %d", i); }
+			cumemcpy(hb, CCV_TENSOR_CPU_MEMORY, b->data.u8, b->info.type, size);
+			cumemcpy(hc, CCV_TENSOR_CPU_MEMORY, c->data.u8, c->info.type, size);
+			REQUIRE(memcmp(hb, hc, size) == 0, "should be the same result on GPU %d, although the weights were freed", i);
+		}
+		_busy_free(busy);
+		ccv_nnc_stream_context_free(stream);
+		ccfree(hb);
+		ccfree(hc);
+		ccv_nnc_tensor_free(a);
+		ccv_nnc_tensor_free(b);
+		ccv_nnc_tensor_free(c);
+	}
+	cuhostfree(pinned);
+	ccv_nnc_sycl_weight_cache_set_eager(0);
+}
+
 TEST_CASE("weights that are kept give their memory back before an allocation fails")
 {
 	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
 	GUARD_ELSE_RETURN(device_count > 0);
 	const int is_default = !getenv("CCV_SYCL_WEIGHT_CACHE_MEMORY_MB");
+	ccv_nnc_sycl_weight_cache_set_eager(1);
 	void* blocks[1024];
 	int i, j, k;
 	dsfmt_t dsfmt;
@@ -2094,6 +2369,93 @@ TEST_CASE("weights that are kept give their memory back before an allocation fai
 	}
 	ccv_nnc_tensor_free(hw);
 	ccv_nnc_tensor_free(ha);
+	ccv_nnc_sycl_weight_cache_set_eager(0);
+}
+
+// Uses these weights once, and returns how many new copies the backend made for it.
+static int _kept_use(ccv_nnc_tensor_t* const a, ccv_nnc_tensor_t* const w, ccv_nnc_tensor_t* const b, ccv_nnc_stream_context_t* const stream, const int device, int* const failed)
+{
+	size_t size, hit_count, new_count, last_new_count;
+	ccv_nnc_sycl_weight_cache_info(device, &size, &hit_count, &last_new_count);
+	*failed += ccv_nnc_cmd_exec(CMD_CONVOLUTION_FORWARD(1, KEPT_CHANNELS, 3, 3, KEPT_CHANNELS), HINT((1, 1), (1, 1)), 0, TENSOR_LIST(a, w), TENSOR_LIST(b), stream) != CCV_NNC_EXEC_SUCCESS;
+	ccv_nnc_sycl_weight_cache_info(device, &size, &hit_count, &new_count);
+	return (int)(new_count - last_new_count);
+}
+
+TEST_CASE("only weights that are used often are kept")
+{
+	const int device_count = ccv_nnc_device_count(CCV_STREAM_CONTEXT_GPU);
+	GUARD_ELSE_RETURN(device_count > 0);
+	ccv_nnc_sycl_weight_cache_set_eager(0);
+	const int is_default = !getenv("CCV_SYCL_WEIGHT_CACHE_MEMORY_MB");
+	enum { WARM, SELDOM, TWICE, AHEAD, OFTEN, WEIGHTS };
+	int i, j;
+	sleep(6); // After an earlier case had to give everything back, there are no new ones for a while.
+	for (i = 0; i < device_count; i++)
+	{
+		ccv_nnc_tensor_param_t params = CPU_TENSOR_NHWC(16F, 1, 8, 8, KEPT_CHANNELS);
+		params.type = GPU(i);
+		ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_cmd_exec(CMD_SET_FORWARD(1), ccv_nnc_no_hint, 0, TENSOR_LIST(), TENSOR_LIST(a), 0);
+		params = CPU_TENSOR_NCHW(16F, KEPT_CHANNELS, KEPT_CHANNELS, 3, 3);
+		params.type = GPU(i);
+		ccv_nnc_tensor_t* w[WEIGHTS];
+		for (j = 0; j < WEIGHTS; j++)
+		{
+			w[j] = ccv_nnc_tensor_new(0, params, 0);
+			ccv_nnc_cmd_exec(CMD_SET_FORWARD(0.001), ccv_nnc_no_hint, 0, TENSOR_LIST(), TENSOR_LIST(w[j]), 0);
+		}
+		ccv_nnc_stream_context_t* const stream = _stream_new(i);
+		int failed = 0;
+		// The first one compiles the kernels and allocates the workspace.
+		_kept_use(a, w[WARM], b, stream, i, &failed);
+		ccv_nnc_stream_context_wait(stream);
+		// To prepare 28 MiB takes 0.15ms, that is worth the memory if it is saved every 0.55s, not if it is every 0.7s.
+		int seldom = 0, twice = 0, ahead = 0, often = 0;
+		for (j = 0; j < 4; j++)
+		{
+			seldom += _kept_use(a, w[SELDOM], b, stream, i, &failed);
+			ccv_nnc_stream_context_wait(stream);
+			usleep(700000);
+		}
+		// Like a text encoder for the two prompts of an image, and then for the next image.
+		for (j = 0; j < 6; j++)
+		{
+			twice += _kept_use(a, w[TWICE], b, stream, i, &failed);
+			ccv_nnc_stream_context_wait(stream);
+			if (j & 1)
+				usleep(1200000);
+		}
+		// These are submitted right after each other, nobody knows how long they take on the device.
+		for (j = 0; j < 6; j++)
+			ahead += _kept_use(a, w[AHEAD], b, stream, i, &failed);
+		ccv_nnc_stream_context_wait(stream);
+		for (j = 0; j < 50 && !often; j++) // 3 are enough, unless something else keeps the machine busy for a second.
+		{
+			often += _kept_use(a, w[OFTEN], b, stream, i, &failed);
+			ccv_nnc_stream_context_wait(stream);
+		}
+		REQUIRE_EQ(failed, 0, "all commands should run on GPU %d", i);
+		REQUIRE_EQ(seldom, 0, "should not keep weights on GPU %d that are not used often enough", i);
+		REQUIRE_EQ(twice, 0, "should not keep weights on GPU %d that are used twice, and then again much later", i);
+		REQUIRE_EQ(ahead, 0, "should not keep weights on GPU %d before the device used them", i);
+		if (is_default)
+		{
+			REQUIRE_EQ(often, 1, "should keep weights on GPU %d that are used often", i);
+			REQUIRE(j >= 3, "should not keep weights on GPU %d before the third use, this was use %d", i, j);
+			size_t size, hit_count, last_hit_count, new_count;
+			ccv_nnc_sycl_weight_cache_info(i, &size, &last_hit_count, &new_count);
+			REQUIRE_EQ(_kept_use(a, w[OFTEN], b, stream, i, &failed), 0, "should not make a second copy");
+			ccv_nnc_sycl_weight_cache_info(i, &size, &hit_count, &new_count);
+			REQUIRE_EQ((int)(hit_count - last_hit_count), 1, "should use the copy");
+		}
+		ccv_nnc_stream_context_free(stream);
+		for (j = 0; j < WEIGHTS; j++)
+			ccv_nnc_tensor_free(w[j]);
+		ccv_nnc_tensor_free(a);
+		ccv_nnc_tensor_free(b);
+	}
 }
 
 #include "case_main.h"

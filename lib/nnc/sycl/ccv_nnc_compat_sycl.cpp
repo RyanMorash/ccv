@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,7 +31,8 @@
 
 enum {
 	CCV_NNC_SYCL_MAX_DEVICE = 64,
-	CCV_NNC_SYCL_STAGING_SIZE = 16 * 1024 * 1024
+	CCV_NNC_SYCL_STAGING_SIZE = 16 * 1024 * 1024,
+	CCV_NNC_SYCL_UPLOAD_SIZE = 2 * 1024 * 1024 // A part of a staging buffer. The device copies the first one while the next are filled.
 };
 
 // Where a piece of managed memory is on the device.
@@ -87,8 +89,10 @@ struct ccv_nnc_sycl_device_t {
 	std::mutex alloc_mutex; // Checking the free memory and allocating has to be one step.
 	size_t allocated; // Without what is in the pool.
 	ccv_nnc_sycl_pool_t pool;
+	ccv_nnc_sycl_pool_t managed_pool; // The same for the host memory of cumallocmanaged, this one needs alloc_mutex too.
 	std::atomic<size_t> weights_size; // What the weight cache has. See Weight Cache below.
 	std::atomic<int> weights_pins; // How many prepared weights are used by commands that are not submitted yet.
+	std::atomic<std::chrono::steady_clock::time_point> finished; // When somebody last waited for this device, or for a stream on it.
 	std::chrono::steady_clock::time_point weights_paused; // Prepare nothing new until then. This one needs the mutex of the cache.
 	std::mutex staging_mutex;
 	uint8_t* staging[2];
@@ -155,7 +159,7 @@ static std::string _ccv_nnc_sycl_device_name(const sycl::device& device)
 	return device.has(sycl::aspect::ext_intel_pci_address) ? name + ", " + device.get_info<sycl::ext::intel::info::device::pci_address>() : name;
 }
 
-ccv_nnc_sycl_device_t::ccv_nnc_sycl_device_t(const int index, const sycl::device& device) : index(index), device(device), context(_ccv_nnc_sycl_context_new(device)), handle(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(device)), name(_ccv_nnc_sycl_device_name(device)), copy_queue(_ccv_nnc_sycl_queue_new(context, device, index)), null_queue(_ccv_nnc_sycl_queue_new(context, device, index)), memory_size(device.get_info<sycl::info::device::global_mem_size>()), has_free_memory(device.has(sycl::aspect::ext_intel_free_memory)), allocated(0), weights_size(0), weights_pins(0), staging(), offload(_ccv_nnc_sycl_queue_new(context, device, index)), queues({ copy_queue, null_queue, offload.queue })
+ccv_nnc_sycl_device_t::ccv_nnc_sycl_device_t(const int index, const sycl::device& device) : index(index), device(device), context(_ccv_nnc_sycl_context_new(device)), handle(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(device)), name(_ccv_nnc_sycl_device_name(device)), copy_queue(_ccv_nnc_sycl_queue_new(context, device, index)), null_queue(_ccv_nnc_sycl_queue_new(context, device, index)), memory_size(device.get_info<sycl::info::device::global_mem_size>()), has_free_memory(device.has(sycl::aspect::ext_intel_free_memory)), allocated(0), weights_size(0), weights_pins(0), finished(std::chrono::steady_clock::now()), staging(), offload(_ccv_nnc_sycl_queue_new(context, device, index)), queues({ copy_queue, null_queue, offload.queue })
 {
 }
 
@@ -187,6 +191,7 @@ static void _ccv_nnc_sycl_device_wait(ccv_nnc_sycl_device_t& device)
 	for (sycl::queue& queue : queues)
 		if (!queue.ext_oneapi_empty())
 			queue.wait();
+	device.finished = std::chrono::steady_clock::now();
 }
 
 // A host task occupies a thread of the SYCL runtime from the time it is submitted to the time its dependencies finish, and there
@@ -769,6 +774,7 @@ static bool _ccv_nnc_sycl_pool_trim(ccv_nnc_sycl_device_t& device)
 	}
 }
 
+static bool _ccv_nnc_sycl_managed_pool_trim(ccv_nnc_sycl_device_t& device);
 static bool _ccv_nnc_sycl_weights_trim(ccv_nnc_sycl_device_t& device);
 
 static void _ccv_nnc_sycl_trimmer_run(void)
@@ -790,6 +796,7 @@ static void _ccv_nnc_sycl_trimmer_run(void)
 				try {
 					has_blocks = _ccv_nnc_sycl_weights_trim(*device) || has_blocks;
 					has_blocks = _ccv_nnc_sycl_pool_trim(*device) || has_blocks;
+					has_blocks = _ccv_nnc_sycl_managed_pool_trim(*device) || has_blocks;
 				} catch (const std::exception&) { // The device is lost. The next command finds out, and says so.
 				}
 		}
@@ -967,13 +974,12 @@ static void _ccv_nnc_sycl_free(ccv_nnc_sycl_device_t& device, void* const ptr, c
 // - If a write and a read are in order on the device, then they are submitted in this order, otherwise nothing could wait for the first
 //   one. This is why the version can change on the host, while the write is still in a queue.
 // - A workspace, or the ring for the managed memory, is written all the time without a new version. Nothing in there gets a copy.
-// Only what is used for the second time without a write in between gets a copy. Activations are written before each use, and the weights
-// that are used once are not worth it. The copies are free memory: everything that asks how much there is counts them, they go away before
-// an allocation fails, and there are no new ones unless enough is left for the activations.
+// Only what is used again and again without a write in between gets a copy, see _ccv_nnc_sycl_weights_is_worth. Activations are written
+// before each use. The copies are free memory: everything that asks how much there is counts them, they go away before an allocation fails,
+// and there are no new ones unless enough is left for the activations.
 // A kernel may still use a copy that nobody can find any more, therefore, its place is only free after the device was waited for.
 
 enum {
-	CCV_NNC_SYCL_WEIGHTS_MIN_COUNT = 2,
 	CCV_NNC_SYCL_WEIGHTS_ALIGNMENT = 4096
 };
 
@@ -1007,7 +1013,7 @@ struct ccv_nnc_sycl_source_t {
 	uintptr_t data;
 	std::string key;
 	uint64_t version;
-	int count; // How often this version was used.
+	std::chrono::steady_clock::time_point uses[2]; // When the last two uses of this version were submitted, 0 if there were none.
 	ccv_nnc_sycl_copy_t* copy; // 0 if there is none.
 };
 
@@ -1038,6 +1044,27 @@ static size_t _ccv_nnc_sycl_weights_limit(const ccv_nnc_sycl_device_t& device)
 		return value && end != value && mb >= 0 ? mb << 20 : -1;
 	}();
 	return limit >= 0 ? (size_t)limit : device.memory_size / 3;
+}
+
+static std::atomic<int> g_weights_is_eager(0);
+
+// Whether these weights should get a copy at this use. It saves the time to prepare them at every use from here on, and takes memory all the
+// time. To prepare them is about as fast as the memory of the device, whatever the format is: 3.4 to 5.6ms for each GiB of the result for a
+// palette, 4 to 6.5ms for row-wise int8, 6 to 9ms for a convolution, plus 1.5 to 3us (measured on Arc Pro B60). Thus, what matters is how
+// often they are used. A copy has to save 1% of the time for each GiB, with that, 1 GiB is worth it if it is used every 0.54s: the steps of
+// SD 1.5 and SDXL are faster than that. A text encoder runs once or twice for an image, and the weights of a large model that takes a second
+// for a step would need a third of the device to save 2%. With 0.75% or 2%, the same models have copies.
+// This looks at the last three uses, since two of them can be the two prompts of an image. The host can be some steps ahead of the device, how
+// far they are apart then tells nothing. Hence, nothing is decided before somebody waited after the last one. With several streams, that may
+// have been for another one: this is a guess about time, the results don't depend on it.
+static bool _ccv_nnc_sycl_weights_is_worth(const ccv_nnc_sycl_device_t& device, const ccv_nnc_sycl_source_t& source, const std::chrono::steady_clock::time_point now, const size_t size)
+{
+	const std::chrono::steady_clock::time_point never;
+	if (g_weights_is_eager.load(std::memory_order_relaxed))
+		return source.uses[1] != never;
+	const double saved = 2.5e-6 + size / 200e9;
+	const std::chrono::duration<double> interval(saved / (0.01 * size / (1 << 30)));
+	return source.uses[0] != never && device.finished.load() > source.uses[1] && now - source.uses[0] <= 2 * interval;
 }
 
 // These all need the mutex of the cache.
@@ -1251,14 +1278,16 @@ uint8_t* ccv_nnc_sycl_weight_t::find(const ccv_nnc_stream_context_t* const strea
 	std::vector<ccv_nnc_sycl_source_t>& sources = weights.sources[memory.base];
 	auto it = std::find_if(sources.begin(), sources.end(), [&](const ccv_nnc_sycl_source_t& other) { return other.data == (uintptr_t)source && other.key == key; });
 	if (it == sources.end())
-		it = sources.insert(it, { (uintptr_t)source, key, memory.version, 0, 0 });
+		it = sources.insert(it, { (uintptr_t)source, key, memory.version, {}, 0 });
 	if (it->version != memory.version)
 	{
 		if (it->copy)
 			_ccv_nnc_sycl_weights_retire(weights, it->copy);
-		*it = { (uintptr_t)source, key, memory.version, 0, 0 };
+		*it = { (uintptr_t)source, key, memory.version, {}, 0 };
 	}
-	it->count = ccv_min(it->count + 1, (int)CCV_NNC_SYCL_WEIGHTS_MIN_COUNT);
+	const bool is_worth = _ccv_nnc_sycl_weights_is_worth(device, *it, now, size);
+	it->uses[0] = it->uses[1];
+	it->uses[1] = now;
 	sycl::event ready;
 	bool has_to_wait = false;
 	if (it->copy)
@@ -1271,7 +1300,7 @@ uint8_t* ccv_nnc_sycl_weight_t::find(const ccv_nnc_stream_context_t* const strea
 			has_to_wait = true, ready = it->copy->ready;
 		++weights.hit_count;
 	} else {
-		if (it->count < CCV_NNC_SYCL_WEIGHTS_MIN_COUNT || now < device.weights_paused)
+		if (!is_worth || now < device.weights_paused)
 			return 0;
 		it->copy = _ccv_nnc_sycl_weights_reserve(weights, device, size);
 		if (!it->copy)
@@ -1349,6 +1378,108 @@ extern "C" void ccv_nnc_sycl_weight_cache_info(const int device_id, size_t* cons
 	*new_count = weights.new_count;
 }
 
+// For tests: whether everything that is used for the second time gets a copy, whatever it saves, and without waiting for the device.
+extern "C" void ccv_nnc_sycl_weight_cache_set_eager(const int is_eager)
+{
+	g_weights_is_eager = is_eager;
+}
+
+// MARK - Host Copies
+
+// One thread copies 13 to 18GB/s from the page cache, and the device can take 26GB/s (measured on Arc Pro B60 with PCIe 5.0 x8). 4 threads
+// are enough to keep it busy, more only take the processors from somebody else. The helpers never call SYCL, thus, they are no problem when
+// the process exits, and they go away when nobody needed them for a second.
+enum {
+	CCV_NNC_SYCL_HOST_COPY_THREADS = 4, // With the one that calls.
+	CCV_NNC_SYCL_HOST_COPY_SIZE = 512 * 1024 // What a thread takes at a time.
+};
+
+struct ccv_nnc_sycl_host_copy_t {
+	const std::function<void(const size_t)>& run;
+	const size_t count;
+	size_t next; // The first one that nobody has started.
+	size_t finished;
+	std::exception_ptr error; // The first one.
+};
+
+struct ccv_nnc_sycl_host_copies_t {
+	std::mutex mutex;
+	std::condition_variable work;
+	std::condition_variable finished;
+	std::vector<ccv_nnc_sycl_host_copy_t*> copies; // The ones that have something left to start.
+	int helpers = 0;
+};
+
+static ccv_nnc_sycl_host_copies_t& _ccv_nnc_sycl_host_copies(void)
+{
+	static ccv_nnc_sycl_host_copies_t* const copies = new ccv_nnc_sycl_host_copies_t();
+	return *copies;
+}
+
+// Works on this copy until everything is started. It can be gone once all of it is finished and the mutex is not held.
+static void _ccv_nnc_sycl_host_copy_run(ccv_nnc_sycl_host_copies_t& copies, ccv_nnc_sycl_host_copy_t& copy, std::unique_lock<std::mutex>& lock)
+{
+	while (copy.next < copy.count)
+	{
+		const size_t i = copy.next++;
+		if (copy.next == copy.count)
+			copies.copies.erase(std::find(copies.copies.begin(), copies.copies.end(), &copy));
+		lock.unlock();
+		std::exception_ptr error;
+		try {
+			copy.run(i);
+		} catch (...) {
+			error = std::current_exception();
+		}
+		lock.lock();
+		if (error && !copy.error)
+			copy.error = error;
+		if (++copy.finished == copy.count)
+			copies.finished.notify_all();
+	}
+}
+
+static void _ccv_nnc_sycl_host_copy_help(void)
+{
+	ccv_nnc_sycl_host_copies_t& copies = _ccv_nnc_sycl_host_copies();
+	std::unique_lock<std::mutex> lock(copies.mutex);
+	while (copies.work.wait_for(lock, std::chrono::seconds(1), [&] { return !copies.copies.empty(); }))
+		_ccv_nnc_sycl_host_copy_run(copies, *copies.copies.front(), lock);
+	--copies.helpers;
+}
+
+// Calls copy(offset, size) for all parts of this size, on several threads and in any order. Returns when all of them did.
+template<typename Copy>
+static void _ccv_nnc_sycl_host_copy(const size_t size, const Copy copy)
+{
+	const size_t count = (size + CCV_NNC_SYCL_HOST_COPY_SIZE - 1) / CCV_NNC_SYCL_HOST_COPY_SIZE;
+	if (count <= 1)
+	{
+		copy(0, size);
+		return;
+	}
+	const std::function<void(const size_t)> run = [&](const size_t i) {
+		const size_t offset = i * CCV_NNC_SYCL_HOST_COPY_SIZE;
+		copy(offset, ccv_min(size - offset, (size_t)CCV_NNC_SYCL_HOST_COPY_SIZE));
+	};
+	static const int max_helpers = ccv_min((int)CCV_NNC_SYCL_HOST_COPY_THREADS, ccv_max((int)std::thread::hardware_concurrency() / 2, 1)) - 1;
+	ccv_nnc_sycl_host_copies_t& copies = _ccv_nnc_sycl_host_copies();
+	ccv_nnc_sycl_host_copy_t host_copy = { run, count, 0, 0, 0 };
+	std::unique_lock<std::mutex> lock(copies.mutex);
+	copies.copies.push_back(&host_copy);
+	try {
+		for (; copies.helpers < ccv_min(max_helpers, (int)ccv_min(count, (size_t)INT_MAX) - 1); ++copies.helpers)
+			std::thread(_ccv_nnc_sycl_host_copy_help).detach();
+	} catch (const std::system_error&) { // There can be no more threads, it works with fewer.
+	}
+	copies.work.notify_all();
+	_ccv_nnc_sycl_host_copy_run(copies, host_copy, lock);
+	copies.finished.wait(lock, [&] { return host_copy.finished == count; });
+	lock.unlock();
+	if (host_copy.error)
+		std::rethrow_exception(host_copy.error);
+}
+
 // MARK - Managed Memory
 
 // The weights of a model that doesn't fit, or shouldn't take all the memory of the device. This is pinned host memory, and each
@@ -1405,6 +1536,92 @@ static size_t _ccv_nnc_sycl_available_host_memory(void)
 		}
 	fclose(file);
 	return available;
+}
+
+// Allocating managed memory costs more than its own time. The driver wants pages of 4MiB from the kernel, which drops the page cache until
+// there are enough of them: up to 30GiB for a model with 6GiB. That can be the file of the model, and then each request reads it from the
+// disk again. Hence, managed memory that is freed also stays in a pool, for the same weights of the next request.
+static std::chrono::seconds _ccv_nnc_sycl_managed_pool_duration(void)
+{
+	static const long long seconds = [] {
+		const char* const value = getenv("CCV_SYCL_OFFLOAD_POOL_SECONDS");
+		char* end = 0;
+		const long long seconds = value ? strtoll(value, &end, 10) : 0;
+		return value && end != value && seconds >= 0 ? ccv_min(seconds, 86400ll) : 300ll; // Somebody looks at the image before the next request.
+	}();
+	return std::chrono::seconds(seconds);
+}
+
+static void _ccv_nnc_sycl_managed_pool_release(ccv_nnc_sycl_device_t& device, const std::multimap<size_t, ccv_nnc_sycl_pool_t::block_t>::iterator it)
+{
+	void* const ptr = it->second.ptr;
+	device.managed_pool.size -= it->first;
+	device.managed_pool.blocks.erase(it);
+	sycl::free(ptr, device.context);
+}
+
+static bool _ccv_nnc_sycl_managed_pool_trim(ccv_nnc_sycl_device_t& device)
+{
+	const auto now = std::chrono::steady_clock::now();
+	while (1)
+	{
+		std::lock_guard<std::mutex> lock(device.alloc_mutex); // Only for one of them, others want to allocate too.
+		std::multimap<size_t, ccv_nnc_sycl_pool_t::block_t>& blocks = device.managed_pool.blocks;
+		if (blocks.empty() || _ccv_nnc_sycl_trimmer().is_ending)
+			return false;
+		const bool is_needed = _ccv_nnc_sycl_available_host_memory() < CCV_NNC_SYCL_MANAGED_HOST_RESERVED_SIZE; // By somebody else.
+		const auto it = std::find_if(blocks.begin(), blocks.end(), [&](const auto& block) { return is_needed || now - block.second.freed >= _ccv_nnc_sycl_managed_pool_duration(); });
+		if (it == blocks.end())
+			return true;
+		_ccv_nnc_sycl_managed_pool_release(device, it);
+	}
+}
+
+// What is available after the pools gave back what they have to for this much.
+static size_t _ccv_nnc_sycl_available_host_memory(const size_t size)
+{
+	size_t available = _ccv_nnc_sycl_available_host_memory();
+	for (ccv_nnc_sycl_device_t* const device : _ccv_nnc_sycl_devices())
+	{
+		std::lock_guard<std::mutex> lock(device->alloc_mutex);
+		while (available < size && !device->managed_pool.blocks.empty())
+		{
+			_ccv_nnc_sycl_managed_pool_release(*device, std::prev(device->managed_pool.blocks.end()));
+			available = _ccv_nnc_sycl_available_host_memory();
+		}
+	}
+	return available;
+}
+
+static void* _ccv_nnc_sycl_managed_pool_take(ccv_nnc_sycl_device_t& device, const size_t size, size_t* const capacity)
+{
+	std::lock_guard<std::mutex> lock(device.alloc_mutex);
+	auto it = device.managed_pool.blocks.lower_bound(size);
+	if (it == device.managed_pool.blocks.end() || it->first - size > size / 8)
+		return 0;
+	it = std::prev(device.managed_pool.blocks.upper_bound(it->first)); // The last one that was freed, as in _ccv_nnc_sycl_pool_take.
+	void* const ptr = it->second.ptr;
+	*capacity = it->first;
+	device.managed_pool.size -= it->first;
+	device.managed_pool.blocks.erase(it);
+	return ptr;
+}
+
+// Keeps no more than half of what would be free without the pool, and nothing if others need the memory.
+static void _ccv_nnc_sycl_managed_pool_put(ccv_nnc_sycl_device_t& device, void* const ptr, const size_t capacity)
+{
+	const size_t available = _ccv_nnc_sycl_available_host_memory();
+	std::lock_guard<std::mutex> lock(device.alloc_mutex);
+	if (available < CCV_NNC_SYCL_MANAGED_HOST_RESERVED_SIZE || device.managed_pool.size + capacity > available)
+	{
+		sycl::free(ptr, device.context);
+		return;
+	}
+	const bool was_empty = device.managed_pool.blocks.empty();
+	device.managed_pool.blocks.insert({ capacity, { ptr, std::chrono::steady_clock::now() } });
+	device.managed_pool.size += capacity;
+	if (was_empty)
+		_ccv_nnc_sycl_trimmer_wake();
 }
 
 // These all need the mutex of the offload.
@@ -1754,10 +1971,12 @@ void* cumallocmanaged(int device_id, size_t size)
 		return 0;
 	SYCL_ENFORCE_BEGIN
 	ccv_nnc_sycl_device_t& sycl_device = _ccv_nnc_sycl_device(device);
-	void* ptr = 0;
-	const size_t available = _ccv_nnc_sycl_available_host_memory();
-	if (available >= size && available - size >= CCV_NNC_SYCL_MANAGED_HOST_RESERVED_SIZE)
-		ptr = sycl::malloc_host(ccv_max(size, (size_t)CCV_NNC_SYCL_HOST_POOL_SIZE + 1), sycl_device.context); // For this device only.
+	size_t capacity = ccv_max(size, (size_t)CCV_NNC_SYCL_HOST_POOL_SIZE + 1);
+	void* ptr = _ccv_nnc_sycl_managed_pool_take(sycl_device, capacity, &capacity);
+	const size_t needed = capacity + CCV_NNC_SYCL_MANAGED_HOST_RESERVED_SIZE;
+	const size_t available = ptr ? needed : _ccv_nnc_sycl_available_host_memory(needed);
+	if (!ptr && available >= needed)
+		ptr = sycl::malloc_host(capacity, sycl_device.context); // For this device only.
 	if (!ptr)
 	{
 		static std::atomic<int> reported(0);
@@ -1765,7 +1984,7 @@ void* cumallocmanaged(int device_id, size_t size)
 			fprintf(stderr, "[ccv_nnc] cannot offload to system memory: requested %.1f MiB, available %.1f MiB of which %.1f MiB are reserved\n", size / 1048576., available / 1048576., CCV_NNC_SYCL_MANAGED_HOST_RESERVED_SIZE / 1048576.);
 		return 0;
 	}
-	_ccv_nnc_sycl_add_memory(ptr, size, CCV_NNC_SYCL_MEMORY_MANAGED, device);
+	_ccv_nnc_sycl_add_memory(ptr, size, CCV_NNC_SYCL_MEMORY_MANAGED, device, capacity);
 	++g_managed_count;
 	std::lock_guard<std::mutex> lock(sycl_device.offload.mutex);
 	sycl_device.offload.managed_size += _ccv_nnc_sycl_managed_align(size);
@@ -1817,7 +2036,7 @@ void cufree(int device_id, void* ptr)
 			device.offload.limit = device.offload.refused = SIZE_MAX;
 		}
 	}
-	sycl::free(ptr, device.context);
+	_ccv_nnc_sycl_managed_pool_put(device, ptr, memory.capacity);
 	SYCL_ENFORCE_END
 }
 
@@ -1853,7 +2072,7 @@ void* cuhostalloc(size_t size)
 	if (size == 0)
 		return 0;
 	SYCL_ENFORCE_BEGIN
-	const size_t available = _ccv_nnc_sycl_available_host_memory();
+	const size_t available = _ccv_nnc_sycl_available_host_memory(size);
 	// Not from sycl::malloc_host: this has to work for all devices, see _ccv_nnc_sycl_context_new why these don't share such memory.
 	void* ptr = size <= available ? mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
 	if (ptr != MAP_FAILED)
@@ -1954,31 +2173,46 @@ static bool _ccv_nnc_sycl_staging(ccv_nnc_sycl_device_t& device)
 	return device.staging[0] && device.staging[1];
 }
 
-// Fill gives the next size bytes at offset, in order.
+// A file that is mapped may have to come from the disk first. The kernel reads ahead for one thread that goes through it in order, and several
+// threads only disturb that: 2.5 instead of 2.8GB/s.
+static bool _ccv_nnc_sycl_is_resident(const uint8_t* const ptr)
+{
+	unsigned char resident = 0;
+	return mincore((void*)((uintptr_t)ptr & ~(uintptr_t)4095), 1, &resident) != 0 || (resident & 1);
+}
+
+// Fill gives the size bytes at offset, several threads call it for different ones. Src is where it takes them from, if that is memory.
 template<typename Fill>
-static void _ccv_nnc_sycl_upload(ccv_nnc_sycl_device_t& device, sycl::queue& queue, uint8_t* const dest, const size_t size, const Fill fill)
+static void _ccv_nnc_sycl_upload(ccv_nnc_sycl_device_t& device, sycl::queue& queue, uint8_t* const dest, const uint8_t* const src, const size_t size, const Fill fill)
 {
 	std::lock_guard<std::mutex> lock(device.staging_mutex);
 	if (!_ccv_nnc_sycl_staging(device))
 		throw std::runtime_error("cannot allocate the staging buffers");
-	sycl::event events[2];
+	constexpr int parts = CCV_NNC_SYCL_STAGING_SIZE / CCV_NNC_SYCL_UPLOAD_SIZE; // Of each staging buffer.
+	sycl::event events[2 * parts];
 	size_t offset;
 	int i = 0;
 	try {
-		for (offset = 0; offset < size; offset += CCV_NNC_SYCL_STAGING_SIZE, i ^= 1)
+		for (offset = 0; offset < size; offset += CCV_NNC_SYCL_UPLOAD_SIZE, i = (i + 1) % (2 * parts))
 		{
-			const size_t chunk_size = ccv_min(size - offset, (size_t)CCV_NNC_SYCL_STAGING_SIZE);
+			const size_t chunk_size = ccv_min(size - offset, (size_t)CCV_NNC_SYCL_UPLOAD_SIZE);
+			uint8_t* const staging = device.staging[i / parts] + (size_t)(i % parts) * CCV_NNC_SYCL_UPLOAD_SIZE;
 			events[i].wait();
-			fill(device.staging[i], offset, chunk_size);
-			events[i] = queue.memcpy(dest + offset, device.staging[i], chunk_size);
+			if (src && !_ccv_nnc_sycl_is_resident(src + offset + chunk_size - 1))
+				fill(staging, offset, chunk_size);
+			else
+				_ccv_nnc_sycl_host_copy(chunk_size, [&](const size_t copy_offset, const size_t copy_size) {
+					fill(staging + copy_offset, offset + copy_offset, copy_size);
+				});
+			events[i] = queue.memcpy(dest + offset, staging, chunk_size);
 		}
 	} catch (...) { // The staging buffers are for the next one once we return.
-		events[0].wait();
-		events[1].wait();
+		for (sycl::event& event : events)
+			event.wait();
 		throw;
 	}
-	events[0].wait_and_throw();
-	events[1].wait_and_throw();
+	for (sycl::event& event : events)
+		event.wait_and_throw();
 }
 
 // Drain takes the next size bytes at offset, in order.
@@ -2018,7 +2252,7 @@ static void _ccv_nnc_sycl_peer_copy(ccv_nnc_sycl_device_t& dest_device, void* co
 	static std::mutex& mutex = *new std::mutex();
 	std::lock_guard<std::mutex> lock(mutex);
 	_ccv_nnc_sycl_download(src_device, src_device.copy_queue, (const uint8_t*)src, size, [&](const uint8_t* const data, const size_t offset, const size_t chunk_size) {
-		_ccv_nnc_sycl_upload(dest_device, dest_device.copy_queue, (uint8_t*)dest + offset, chunk_size, [&](uint8_t* const staging, const size_t staging_offset, const size_t staging_size) {
+		_ccv_nnc_sycl_upload(dest_device, dest_device.copy_queue, (uint8_t*)dest + offset, 0, chunk_size, [&](uint8_t* const staging, const size_t staging_offset, const size_t staging_size) {
 			memcpy(staging, data + staging_offset, staging_size);
 		});
 	});
@@ -2083,7 +2317,7 @@ static bool _ccv_nnc_sycl_copy(sycl::queue& queue, void* const dest, const int d
 	// Everything before this has to finish anyway, don't keep others from the staging buffers meanwhile.
 	queue.wait_and_throw();
 	if (dest_device >= 0)
-		_ccv_nnc_sycl_upload(_ccv_nnc_sycl_device(dest_device), queue, (uint8_t*)dest, size, [&](uint8_t* const data, const size_t offset, const size_t chunk_size) {
+		_ccv_nnc_sycl_upload(_ccv_nnc_sycl_device(dest_device), queue, (uint8_t*)dest, (const uint8_t*)src, size, [&](uint8_t* const data, const size_t offset, const size_t chunk_size) {
 			memcpy(data, (const uint8_t*)src + offset, chunk_size);
 		});
 	else
@@ -2211,11 +2445,13 @@ void cufileread(const int fd, const off_t file_offset, void* const buf, const si
 				break;
 			count += ret;
 		}
-		// The size is padded to 128 bytes for a tensor on GPU, the file can end before that.
-		if (count + 128 <= chunk_size || (count == 0 && offset == 0))
+		if (count == chunk_size)
+			return;
+		// The size is padded to 128 bytes for a tensor on GPU, the file can end before that. This is only a piece of it, thus, look at what is
+		// missing until the end: the last pieces can be smaller than the padding.
+		if (offset + count == 0 || offset + count + 128 <= size)
 			throw ccv_nnc_sycl_file_error_t("the file is too short");
-		if (count < chunk_size)
-			memset(data + count, 0, chunk_size - count);
+		memset(data + count, 0, chunk_size - count);
 	};
 	SYCL_ENFORCE_BEGIN
 	if (!buf)
@@ -2233,7 +2469,9 @@ void cufileread(const int fd, const off_t file_offset, void* const buf, const si
 			_ccv_nnc_sycl_offload_remove(memory.device, memory.base);
 		}
 		try {
-			read_fully((uint8_t*)buf, 0, size);
+			_ccv_nnc_sycl_host_copy(size, [&](const size_t offset, const size_t copy_size) {
+				read_fully((uint8_t*)buf + offset, offset, copy_size);
+			});
 		} catch (const ccv_nnc_sycl_file_error_t&) {
 			memset(buf, 0xff, size);
 			throw;
@@ -2243,7 +2481,7 @@ void cufileread(const int fd, const off_t file_offset, void* const buf, const si
 	ccv_nnc_sycl_device_t& device = _ccv_nnc_sycl_device(memory.device);
 	_ccv_nnc_sycl_device_wait(device);
 	try {
-		_ccv_nnc_sycl_upload(device, device.copy_queue, (uint8_t*)buf, size, read_fully);
+		_ccv_nnc_sycl_upload(device, device.copy_queue, (uint8_t*)buf, 0, size, read_fully);
 	} catch (const ccv_nnc_sycl_file_error_t&) {
 		device.copy_queue.memset(buf, 0xff, size).wait_and_throw();
 		throw;
@@ -2466,6 +2704,7 @@ static void _ccv_nnc_sycl_queue_wait(const int device, sycl::queue& queue)
 		nanosleep(&interval, 0);
 	}
 	queue.wait_and_throw();
+	_ccv_nnc_sycl_device(device).finished = std::chrono::steady_clock::now();
 	// A kernel with a page fault can finish like any other, and only the next one fails. The driver may know already.
 	_ccv_nnc_sycl_check_lost(device);
 }
