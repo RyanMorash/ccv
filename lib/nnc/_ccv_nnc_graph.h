@@ -76,6 +76,11 @@ typedef struct {
 	// Below are only relevant to sub-graph nodes (case_of, while).
 	int _inline_graph_ref[2]; // Reference to the sub-graph. Starts at 1.
 	int* _heap_graph_ref;
+#ifdef HAVE_SYCL
+	// For the first 32 outputs, bit i is for output i. These are 0 if the graph is not compiled from a symbolic one: afterwards, nobody can tell who reads a tensor.
+	uint32_t output_unread; // Neither a command nor the caller reads it.
+	uint32_t output_read_once; // One command reads it, as one of its inputs, and the caller doesn't.
+#endif
 	union {
 		struct {
 			ccv_nnc_graph_case_of_f expr;

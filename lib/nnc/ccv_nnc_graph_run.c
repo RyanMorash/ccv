@@ -571,6 +571,55 @@ static co_routine_t* _ccv_nnc_graph_exec_run_task(ccv_nnc_graph_t* const graph, 
 	return 0;
 }
 
+#ifdef HAVE_SYCL
+// Commands that are next to each other can share a kernel. Returns how many did, 0 if this node has to run on its own.
+static int _ccv_nnc_graph_exec_run_chain(ccv_nnc_graph_t* const graph, ccv_nnc_graph_exec_info_t* const exec_info, const ccv_nnc_graph_exec_schedule_t* const schd_info, const int* const psort, const int start_index, const int exec_info_size, ccv_nnc_tensor_tape_t* const tensor_tape)
+{
+	if (tensor_tape || CCV_CLI_OUTPUT_LEVEL_IS(CCV_CLI_INFO)) // Whoever wants to see the commands gets all of them.
+		return 0;
+	ccv_nnc_graph_exec_chain_t execs[CCV_NNC_GRAPH_EXEC_CHAIN_MAX_SIZE];
+	const ccv_nnc_graph_exec_schedule_t* schds[CCV_NNC_GRAPH_EXEC_CHAIN_MAX_SIZE];
+	const ccv_nnc_graph_exec_schedule_t* const first_schd = schd_info + (psort ? psort[start_index] : start_index);
+	int i, j, size = 0;
+	for (i = start_index; i < exec_info_size && size < CCV_NNC_GRAPH_EXEC_CHAIN_MAX_SIZE; i++)
+	{
+		const int idx = psort ? psort[i] : i;
+		const ccv_nnc_graph_exec_info_t* const node = exec_info + idx;
+		const ccv_nnc_graph_exec_schedule_t* const schd = schd_info + idx;
+		if (node->cmd.cmd == CCV_NNC_GRAPH_FORWARD || node->cmd.cmd == CCV_NNC_GRAPH_BACKWARD || node->tensor_wraps_ref || node->input_size == 0 || schd->stream_size != 1)
+			break;
+		if (SCHEDULE_STREAMS(*schd)[0] != SCHEDULE_STREAMS(*first_schd)[0])
+			break;
+		execs[size] = (ccv_nnc_graph_exec_chain_t){
+			.cmd = &node->cmd,
+			.inputs = node->inputs,
+			.outputs = node->inputs + node->input_size,
+			.input_size = node->input_size,
+			.output_size = node->output_size,
+			.output_unread = node->output_unread,
+			.output_read_once = node->output_read_once,
+		};
+		schds[size++] = schd;
+		if (!node->output_read_once || SCHEDULE_SIGNALS(*schd)[0] >= 0) // Only the last command can emit a signal.
+			break;
+	}
+	if (size < 2)
+		return 0;
+	size = ccv_nnc_graph_exec_chain_size(execs, size);
+	if (!size)
+		return 0;
+	ccv_nnc_stream_context_t* const stream = graph->streams[SCHEDULE_STREAMS(*first_schd)[0]];
+	// What any of these commands waits for comes from a node before the first one, because no command in between emits a signal.
+	for (i = 0; i < size; i++)
+		for (j = 0; j < schds[i]->wait_size; j++)
+			ccv_nnc_stream_context_wait_signal(stream, graph->signals[schds[i]->waits[j]]);
+	size = ccv_nnc_graph_exec_chain(execs, size, stream);
+	if (size > 0 && SCHEDULE_SIGNALS(*schds[size - 1])[0] >= 0)
+		ccv_nnc_stream_context_emit_signal(stream, graph->signals[SCHEDULE_SIGNALS(*schds[size - 1])[0]]);
+	return size;
+}
+#endif
+
 static void _ccv_nnc_graph_mark_outgoing_streams_blocked_by_task(ccv_nnc_graph_t* const graph, const ccv_nnc_graph_exec_schedule_t* const schd_info, ccv_nnc_graph_exec_info_t* const node, co_routine_t* const task)
 {
 	int i, j;
@@ -642,6 +691,14 @@ static co_decl_task(_ccv_nnc_graph_exec_run_loop, (ccv_nnc_graph_t* const graph,
 			}
 		if (blocked)
 			continue;
+#ifdef HAVE_SYCL
+		const int chain_size = _ccv_nnc_graph_exec_run_chain(CO_P(graph), CO_P(exec_info), CO_P(schd_info), CO_P(psort), CO_V(i), CO_P(exec_info_size), CO_P(tensor_tape));
+		if (chain_size > 0)
+		{
+			CO_V(i) += chain_size - 1;
+			continue;
+		}
+#endif
 		CO_V(task) = _ccv_nnc_graph_exec_run_task(CO_P(graph), CO_V(node), CO_V(schd), CO_V(idx), CO_P(tensor_tape), CO_P(flags));
 		if (CO_V(task))
 		{

@@ -1,4 +1,4 @@
-#include <nnc/sycl/ccv_nnc_sycl.hpp>
+#include <nnc/sycl/ccv_nnc_chain_sycl.hpp>
 
 static int _ccv_nnc_gelu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
@@ -13,7 +13,6 @@ static int _ccv_nnc_gelu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	const int tanh = cmd.info.gelu.tanh;
 	sycl::queue& queue = ccv_nnc_stream_context_get_queue(stream_context);
 	// 0.5 * (1 + tanh(y)) is sigmoid(2 * y). That is half the time in 16-bit, and exact where 1 + tanh(y) cancels out.
-	// For the same reason, 1 + erf(y) is erfc(-y).
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(a->info.datatype, [&](const auto a_type) {
 		using A = typename decltype(a_type)::type;
 		return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(b->info.datatype, [&](const auto b_type) {
@@ -21,7 +20,7 @@ static int _ccv_nnc_gelu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			if (tanh)
 				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x / (1.f + sycl::exp(-2.f * 0.797884560802865355f * (x + 0.044715f * x * x * x))); });
 			else
-				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x * 0.5f * sycl::erfc(x * -0.70710678118654752440f); });
+				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return ccv_nnc_sycl_gelu(x); });
 		});
 	});
 	CCV_NNC_SYCL_END(cmd)

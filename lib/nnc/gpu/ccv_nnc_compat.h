@@ -111,6 +111,21 @@ void ccv_nnc_tensor_prefetch_async(ccv_nnc_tensor_t* const tensor, const ccv_nnc
 // For the outputs of a command that failed on the GPU, when nobody gets its status. Integers stay as they are.
 void ccv_nnc_tensors_set_nan(ccv_nnc_tensor_t* const* const tensors, const int tensor_size, ccv_nnc_stream_context_t* const stream_context);
 void ccv_nnc_graph_exec_set_nan(const ccv_nnc_cmd_t cmd, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context); // Only if this command uses the GPU.
+// Commands that run one after the other on a stream can share a kernel, if nobody else reads the tensors in between. See ccv_nnc_chain_sycl.cpp.
+enum {
+	CCV_NNC_GRAPH_EXEC_CHAIN_MAX_SIZE = 6
+};
+typedef struct {
+	const ccv_nnc_cmd_t* cmd;
+	ccv_nnc_tensor_t* const* inputs;
+	ccv_nnc_tensor_t* const* outputs;
+	int input_size;
+	int output_size;
+	uint32_t output_unread; // See ccv_nnc_graph_exec_info_t.
+	uint32_t output_read_once;
+} ccv_nnc_graph_exec_chain_t;
+CCV_WARN_UNUSED(int) ccv_nnc_graph_exec_chain_size(const ccv_nnc_graph_exec_chain_t* const execs, const int size); // How many of these commands can share a kernel, 0 if the first one cannot.
+CCV_WARN_UNUSED(int) ccv_nnc_graph_exec_chain(const ccv_nnc_graph_exec_chain_t* const execs, const int size, ccv_nnc_stream_context_t* const stream_context); // Returns how many it submitted. If that is 0, nothing happened.
 #endif
 #ifdef __cplusplus
 }

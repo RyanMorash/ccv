@@ -2,7 +2,7 @@ include ../../config.mk
 
 SYCLFLAGS := -O3 -Wall -I"../../" $(SYCLFLAGS)
 
-SRCS := ccv_nnc_compat_sycl.cpp ccv_nnc_move_sycl.cpp ccv_nnc_palettize_sycl.cpp
+SRCS := ccv_nnc_compat_sycl.cpp ccv_nnc_chain_sycl.cpp ccv_nnc_move_sycl.cpp ccv_nnc_palettize_sycl.cpp
 
 SRC_OBJS := $(patsubst %.cpp,%.o,$(SRCS))
 

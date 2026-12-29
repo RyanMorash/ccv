@@ -1,4 +1,4 @@
-#include <nnc/sycl/ccv_nnc_sycl.hpp>
+#include <nnc/sycl/ccv_nnc_chain_sycl.hpp>
 
 static int _ccv_nnc_swish_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
@@ -19,7 +19,7 @@ static int _ccv_nnc_swish_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hin
 			if (beta == 1)
 				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [](const float x) { return x / (1.f + sycl::exp(-x)); });
 			else
-				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [=](const float x) { return x / (1.f + sycl::exp(-beta * x)); });
+				ccv_nnc_sycl_walk_unary(queue, views, (const A*)a->data.u8, (B*)b->data.u8, [=](const float x) { return ccv_nnc_sycl_swish(x, beta); });
 		});
 	});
 	CCV_NNC_SYCL_END(cmd)

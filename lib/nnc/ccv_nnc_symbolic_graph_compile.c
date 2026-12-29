@@ -4080,6 +4080,68 @@ static void _ccv_nnc_symbolic_graph_prep_dup_breakpoints_free(ccv_nnc_symbolic_g
 	} ccv_nnc_graph_visit_endfor
 }
 
+#ifdef HAVE_SYCL
+// Find the outputs that only the next command needs, such commands can share a kernel. A graph with sub-graphs has other ways to refer to a tensor, there is
+// nothing to find in these.
+static void _ccv_nnc_graph_exec_arena_mark_outputs(const ccv_nnc_symbolic_graph_prep_t* const graph_prep, const ccv_nnc_tensor_bind_t* const tensor_binds, const int tensor_bind_size, const ccv_nnc_tensor_symbol_t* const outputs, const int output_size, const ccv_nnc_graph_exec_arena_t* const graph_exec_arena)
+{
+	const ccv_nnc_symbolic_graph_t* const symbolic_graph = graph_prep->symbolic_graph;
+	if (symbolic_graph->p || (symbolic_graph->sub_graphs && symbolic_graph->sub_graphs->rnum > 0))
+		return;
+	const ccv_nnc_tensor_symbol_info_t* const tensor_symbol_info = graph_prep->tensor_symbol_info;
+	const ccv_nnc_graph_exec_symbol_info_t* const exec_symbol_info = graph_prep->exec_symbol_info;
+	const int tensor_symbol_info_size = graph_prep->tensor_symbol_info_size;
+	int i, j;
+	// How often each symbol is read. If anything else can see it, that counts as 2.
+	int* const reads = (int*)cccalloc(tensor_symbol_info_size * 2, sizeof(int));
+	int* const writes = reads + tensor_symbol_info_size;
+	for (i = 0; i < tensor_bind_size; i++)
+		if (tensor_binds[i].symbol.graph == symbolic_graph && tensor_binds[i].symbol.d >= 0)
+			reads[tensor_binds[i].symbol.d] += 2;
+	for (i = 0; i < output_size; i++)
+		if (outputs[i].graph == symbolic_graph && outputs[i].d >= 0)
+			reads[outputs[i].d] += 2;
+	for (i = 0; i < tensor_symbol_info_size; i++)
+	{
+		const ccv_nnc_tensor_symbol_info_t* const info = tensor_symbol_info + i;
+		if (CCV_NNC_TENSOR_SYMBOL_IS_DEAD(info->flags))
+			continue;
+		if (info->alias_ref)
+			reads[i] += 2, reads[info->alias_ref - 1] += 2;
+		if (info->assign_ref || info->r_assign_ref || info->bypass_ref || info->r_bypass_ref || info->p_ref || info->s_ref || TENSOR_REQUIRE_INIT(info->flags) || (info->flags & CCV_NNC_TENSOR_SYMBOL_TAPE_VAR))
+			reads[i] += 2;
+	}
+	for (i = 0; i < graph_prep->exec_symbol_info_size; i++)
+	{
+		if (CCV_NNC_GRAPH_EXEC_IS_DEAD(exec_symbol_info[i].flags))
+			continue;
+		for (j = 0; j < exec_symbol_info[i].input_size; j++)
+			if (exec_symbol_info[i].inputs[j] >= 0)
+				++reads[exec_symbol_info[i].inputs[j]];
+		for (j = 0; j < exec_symbol_info[i].output_size; j++)
+			if (exec_symbol_info[i].outputs[j] >= 0)
+				++writes[exec_symbol_info[i].outputs[j]];
+	}
+	for (i = 0; i < graph_prep->exec_symbol_info_size; i++)
+	{
+		if (!graph_exec_arena->graph_execs[i].graph)
+			continue;
+		ccv_nnc_graph_exec_info_t* const exec_info = (ccv_nnc_graph_exec_info_t*)ccv_array_get(graph_prep->graph->exec_info, graph_exec_arena->graph_execs[i].d);
+		for (j = 0; j < ccv_min(exec_symbol_info[i].output_size, 32); j++)
+		{
+			const int d = exec_symbol_info[i].outputs[j];
+			if (d < 0 || writes[d] != 1)
+				continue;
+			if (reads[d] == 0)
+				exec_info->output_unread |= (uint32_t)1 << j;
+			else if (reads[d] == 1)
+				exec_info->output_read_once |= (uint32_t)1 << j;
+		}
+	}
+	ccfree(reads);
+}
+#endif
+
 const ccv_nnc_symbolic_graph_compile_param_t ccv_nnc_default_compile_params = {};
 
 void ccv_nnc_symbolic_graph_compile(const ccv_nnc_symbolic_graph_t* const symbolic_graph, const ccv_nnc_symbolic_graph_compile_param_t compile_params, const ccv_nnc_tensor_bind_t* const tensor_binds, const int tensor_bind_size, const ccv_nnc_tensor_symbol_t* const outputs, const int output_size, const ccv_nnc_graph_exec_symbol_t* const sources, const int source_size, const ccv_nnc_graph_exec_symbol_t* const destinations, const int destination_size, ccv_nnc_graph_t** const graph_ref, ccv_nnc_tensor_arena_t** const tensor_arena_ref, ccv_nnc_graph_exec_arena_t** const graph_exec_arena_ref)
@@ -4107,6 +4169,9 @@ void ccv_nnc_symbolic_graph_compile(const ccv_nnc_symbolic_graph_t* const symbol
 	ccv_nnc_graph_exec_arena_t* graph_exec_arena = _ccv_nnc_graph_exec_arena_new(symbolic_graph, sources, source_size, destinations, destination_size, graph_prep, tensor_arena);
 	_ccv_nnc_graph_exec_arena_topsort(graph_prep->graph, graph_exec_arena);
 	_ccv_nnc_graph_exec_arena_fixup_pair_ref(graph_exec_arena, graph_prep, graph_exec_arena);
+#ifdef HAVE_SYCL
+	_ccv_nnc_graph_exec_arena_mark_outputs(graph_prep, tensor_binds, tensor_bind_size, outputs, output_size, graph_exec_arena);
+#endif
 	*graph_exec_arena_ref = graph_exec_arena;
 	_ccv_nnc_symbolic_graph_prep_free(graph_prep);
 }

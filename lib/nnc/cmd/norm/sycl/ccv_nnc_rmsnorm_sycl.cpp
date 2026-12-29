@@ -1,14 +1,8 @@
 #include "_ccv_nnc_norm_sycl.h"
 
-static int _ccv_nnc_rmsnorm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
+static inline ccv_nnc_sycl_norm_param_t _ccv_nnc_rmsnorm_params(const ccv_nnc_cmd_t& cmd)
 {
-	CCV_NNC_SYCL_BEGIN(inputs, input_size, outputs, output_size, stream_context)
-	const int elementwise_affine = cmd.info.rmsnorm.elementwise_affine;
-	assert(input_size == 2 || input_size == 1);
-	assert(output_size >= 1);
-	if (elementwise_affine && (input_size < 2 || !inputs[1]))
-		return CCV_NNC_EXEC_INVALID;
-	const ccv_nnc_sycl_norm_param_t params = {
+	return {
 		.op = CCV_NNC_SYCL_NORM_RMS,
 		.reduce_count = cmd.info.rmsnorm.count,
 		.reduce_axis = cmd.info.rmsnorm.axis,
@@ -18,7 +12,22 @@ static int _ccv_nnc_rmsnorm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t h
 		.epsilon = cmd.info.rmsnorm.epsilon,
 		.output_scale = cmd.info.rmsnorm.scale,
 	};
-	return ccv_nnc_sycl_norm(params, inputs[0], elementwise_affine ? inputs[1] : 0, 0, outputs[0], 0, output_size > 1 ? outputs[1] : 0, stream_context);
+}
+
+int ccv_nnc_sycl_rmsnorm_chain(const ccv_nnc_cmd_t& cmd, const ccv_nnc_sycl_chain_t& chain, const ccv_nnc_tensor_t* const a, const ccv_nnc_tensor_t* const scale, ccv_nnc_tensor_t* const b, ccv_nnc_stream_context_t* const stream_context)
+{
+	return ccv_nnc_sycl_norm_chain(_ccv_nnc_rmsnorm_params(cmd), chain, a, scale, 0, b, stream_context);
+}
+
+static int _ccv_nnc_rmsnorm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
+{
+	CCV_NNC_SYCL_BEGIN(inputs, input_size, outputs, output_size, stream_context)
+	const int elementwise_affine = cmd.info.rmsnorm.elementwise_affine;
+	assert(input_size == 2 || input_size == 1);
+	assert(output_size >= 1);
+	if (elementwise_affine && (input_size < 2 || !inputs[1]))
+		return CCV_NNC_EXEC_INVALID;
+	return ccv_nnc_sycl_norm(_ccv_nnc_rmsnorm_params(cmd), inputs[0], elementwise_affine ? inputs[1] : 0, 0, outputs[0], 0, output_size > 1 ? outputs[1] : 0, stream_context);
 	CCV_NNC_SYCL_END(cmd)
 }
 

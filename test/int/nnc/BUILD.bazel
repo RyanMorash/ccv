@@ -742,3 +742,17 @@ cc_binary(
 		"//lib:nnc"
 	]
 )
+
+cc_binary(
+	name = "sycl.chain.tests",
+	srcs = ["sycl.chain.tests.c"],
+	copts = ccv_default_copts(),
+	target_compatible_with = select({
+		"//config:have_sycl": [],
+		"//conditions:default": ["@platforms//:incompatible"]
+	}),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)

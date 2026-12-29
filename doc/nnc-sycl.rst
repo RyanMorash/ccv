@@ -63,6 +63,13 @@ With ``CCV_NNC_QX_8I_ROWWISE_HADAMARD_256`` (such as the 4-bit S versions of the
 
 If the activations are not quantized (fewer than 1024 rows, fewer than 1536 channels, FP32, or ``CCV_SYCL_GEMM_INT8_ACTIVATIONS=0``), the rotated ones have the data type of the activations. In FP16 this needs headroom: a block of 256 activations with a norm (the square root of the sum of squares) above 65504 can overflow, although each of them is finite and the result would be, too. The output is Inf or NaN then. The CUDA backend also rotates in the data type of the activations where it multiplies the codes. For comparison, the largest norm in Krea 2 Turbo is about 1500. BF16 and FP32 don't have this limit.
 
+Shared Kernels
+--------------
+
+Normalizations and elementwise commands wait for memory, and models have many of them next to each other. If a command is the only one that reads what the command before wrote, both can share a kernel, and the tensor in between is never written. ``ccv_nnc_symbolic_graph_compile`` finds these tensors, ``ccv_nnc_graph_run.c`` asks before every command, and ``lib/nnc/sycl/ccv_nnc_chain_sycl.cpp`` has the sequences. The results have the same bits as the ones of separate commands, since each value is rounded to the data type of the tensor in between.
+
+That is only for graphs that are compiled from a symbolic one and run with a static schedule. A tensor that is in ``tensor_binds`` or ``outputs`` of ``ccv_nnc_symbolic_graph_compile`` is always written, therefore, add the ones there that you want to look at. With ``CCV_SYCL_CHAIN=0``, or if the commands are printed (``CCV_CLI_INFO``), all of them run on their own.
+
 Memory
 ------
 
@@ -96,6 +103,7 @@ Variable                               Default    What it does
 ``CCV_SYCL_GEMM_INT8_ACTIVATIONS``     unset      Large multiplications with 8-bit weights use 8-bit activations. Unset: not
                                                   if there are fewer output than input channels, unless the weights are
                                                   rotated (``CCV_NNC_QX_8I_ROWWISE_HADAMARD_256``), 0: never, 1: always
+``CCV_SYCL_CHAIN``                     1          0 runs each command of a graph on its own, see Shared Kernels
 ``CCV_SYCL_ABORT_ON_FAILURE``          0          1 aborts at the first command that fails
 ``CCV_SYCL_EXIT_ON_DEVICE_LOST``       1          0 keeps the process running with errors when a GPU is lost, otherwise it
                                                   exits with status 75

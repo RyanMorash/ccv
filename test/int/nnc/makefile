@@ -18,7 +18,7 @@ TARGETS += relative_bias_attention.tests attention_residual.tests message_gate.t
 TARGETS += tmcq_mps.tests tmcq_cuda.tests tmcq_codebook_paths_mps.tests ftq.tests ftq_mps.tests
 
 ifneq ($(SYCL_COMPAT_LIB),)
-	TARGETS += sycl.runtime.tests sycl.error.tests sycl.offload.tests sycl.util.tests sycl.blas.tests sycl.gemm.tests sycl.ew.tests sycl.convolution.tests sycl.attention.tests sycl.norm.tests sycl.activation.tests sycl.pool.tests sycl.index.tests sycl.reduce.tests sycl.random.tests sycl.models.tests
+	TARGETS += sycl.runtime.tests sycl.error.tests sycl.offload.tests sycl.util.tests sycl.blas.tests sycl.gemm.tests sycl.ew.tests sycl.convolution.tests sycl.attention.tests sycl.norm.tests sycl.activation.tests sycl.pool.tests sycl.index.tests sycl.reduce.tests sycl.random.tests sycl.models.tests sycl.chain.tests
 	# Run the tests for CUDA on SYCL, and with SYCL_ALIAS_MPS=1 the ones for MPS too.
 	CFLAGS += -include ccv_nnc_sycl_backend_alias.h
 ifneq ($(SYCL_ALIAS_MPS),)

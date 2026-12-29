@@ -129,6 +129,9 @@ static inline void _ccv_nnc_norm_save(const norm_context_t& context, const int64
 
 // MARK - Rows
 
+template<typename Chain>
+using norm_chain_views_t = ccv_nnc_sycl_views_t<std::max(Chain::OPERAND_SIZE, 1)>;
+
 struct norm_row_t {
 	size_t count; // The elements in a row.
 	// A row is made of blocks that share one scale and one bias, the strides are from block to block. If a block is one element,
@@ -142,8 +145,9 @@ struct norm_row_t {
 // scale and the bias are either for each element, or for the row.
 // AFFINE is for layer norm with a scale and a bias, or RMS norm with a scale, if these are for each element and have the data type of the tensors, as
 // in all models: then the loads don't depend on any condition and are under way at the same time. Without it, both can be anything.
-template<typename T, bool VARIANCE, bool AFFINE>
-static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_context, const norm_views_t& keep_views, const norm_row_t& norm_row, const int sub_groups, const bool back)
+// A and B are the data types of a and b, T is the one of the command. If they are different, or there is a chain, this does the commands around it too.
+template<typename T, bool VARIANCE, bool AFFINE, typename A = T, typename B = T, typename Chain = ccv_nnc_sycl_chain_kernel_t<>>
+static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_context, const norm_views_t& keep_views, const norm_row_t& norm_row, const int sub_groups, const bool back, const Chain& norm_chain = Chain(), const norm_chain_views_t<Chain>& norm_chain_views = norm_chain_views_t<Chain>())
 {
 	constexpr int V = NORM_VECTOR_SIZE;
 	const norm_context_t context = norm_context;
@@ -158,8 +162,10 @@ static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_con
 	const size_t groups = (keep.count + group_rows - 1) / group_rows;
 	const uint32_t step = sub_groups * NORM_MESSAGE_COUNT; // From one message of this sub-group to the next.
 	const uint32_t steps = (count + step - 1) / step;
-	const T* const a = (const T*)context.data[NORM_A];
-	T* const b = (T*)context.data[NORM_B];
+	const A* const a = (const A*)context.data[NORM_A];
+	B* const b = (B*)context.data[NORM_B];
+	const Chain chain = norm_chain;
+	const norm_chain_views_t<Chain> chain_views = norm_chain_views;
 	queue.parallel_for(sycl::nd_range<1>(groups * local_size, local_size), [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(NORM_SUB_GROUP_SIZE)]] {
 		const sycl::sub_group sub_group = item.get_sub_group();
 		const uint32_t sub_group_id = sub_group.get_group_linear_id();
@@ -172,8 +178,11 @@ static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_con
 		{
 			int64_t offset[NORM_OPERAND_SIZE];
 			ccv_nnc_sycl_unravel<NORM_OPERAND_SIZE>(keep.nd, keep.dim, keep.stride, row, is_32_bit, offset);
-			const T* const ap = a + offset[NORM_A];
-			T* const bp = b + offset[NORM_B];
+			const A* const ap = a + offset[NORM_A];
+			B* const bp = b + offset[NORM_B];
+			int64_t chain_offset[std::max(Chain::OPERAND_SIZE, 1)];
+			if constexpr (Chain::OPERAND_SIZE > 0)
+				ccv_nnc_sycl_unravel<Chain::OPERAND_SIZE>(chain_views.nd, chain_views.dim, chain_views.stride, row, is_32_bit, chain_offset);
 			// The first message stays in registers, most rows of attention heads are not longer than that.
 			float x0[V] = {};
 			if (first < count)
@@ -256,12 +265,23 @@ static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_con
 				if (j >= count)
 					continue;
 				typename ccv_nnc_sycl_vector_t<T>::type scales, biases;
+				typename Chain::values_t values;
 				if constexpr (AFFINE)
 				{
 					scales = ccv_nnc_sycl_vector_t<T>::load((const T*)context.data[NORM_SCALE] + offset[NORM_SCALE] + j, (size_t)0);
 					if constexpr (VARIANCE)
 						biases = ccv_nnc_sycl_vector_t<T>::load((const T*)context.data[NORM_BIAS] + offset[NORM_BIAS] + j, (size_t)0);
 				}
+				chain.load(chain_offset, j, values);
+				const auto store = [&](float (&x)[V]) {
+					if constexpr (Chain::SIZE > 0)
+					{
+						for (int k = 0; k < V; k++)
+							x[k] = ccv_nnc_sycl_chain_round<T>(x[k], chain.op.zero);
+						chain.apply(values, x);
+					}
+					_ccv_nnc_norm_store_vector(bp + j, x);
+				};
 				float x[V];
 				if (i == 0)
 					for (int k = 0; k < V; k++)
@@ -277,7 +297,7 @@ static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_con
 					if constexpr (VARIANCE)
 						for (int k = 0; k < V; k++)
 							x[k] += ccv_nnc_sycl_vector_t<T>::get(biases, k) * context.output_scale;
-					_ccv_nnc_norm_store_vector(bp + j, x);
+					store(x);
 					continue;
 				}
 				if (context.data[NORM_SCALE])
@@ -298,7 +318,7 @@ static void _ccv_nnc_norm_row(sycl::queue& queue, const norm_context_t& norm_con
 						for (int k = 0; k < V; k++)
 							x[k] *= _ccv_nnc_norm_gate(context.op, bias[k]);
 				}
-				_ccv_nnc_norm_store_vector(bp + j, x);
+				store(x);
 			}
 		}
 	});
@@ -965,7 +985,7 @@ static int _ccv_nnc_norm_dims(const ccv_nnc_sycl_norm_param_t& params, const ccv
 template<typename T>
 static bool _ccv_nnc_norm_is_aligned(const norm_context_t& context, const int i)
 {
-	switch (i == NORM_A || i == NORM_B ? (int)ccv_nnc_sycl_traits_t<T>::datatype : context.datatype[i])
+	switch (context.datatype[i])
 	{
 		case CCV_16F:
 			return ccv_nnc_sycl_vector_t<sycl::half>::is_aligned((const sycl::half*)context.data[i]);
@@ -1178,6 +1198,27 @@ static inline int _ccv_nnc_norm_is_float(const int datatype)
 	return datatype == CCV_32F || datatype == CCV_16F || datatype == CCV_16BF;
 }
 
+static int _ccv_nnc_norm_context(const ccv_nnc_sycl_norm_param_t& params, const ccv_nnc_tensor_view_t* const (&tensors)[NORM_OPERAND_SIZE], norm_context_t* const context, norm_dims_t* const dims)
+{
+	*context = {
+		.op = params.op,
+		.epsilon = params.epsilon,
+		.limit = params.clip ? 1.f / params.output_scale : INFINITY,
+		.output_scale = params.output_scale,
+	};
+	int i;
+	for (i = 0; i < NORM_OPERAND_SIZE; i++)
+	{
+		if (!tensors[i])
+			continue;
+		if (!_ccv_nnc_norm_is_float(tensors[i]->info.datatype))
+			return 0;
+		context->datatype[i] = tensors[i]->info.datatype;
+		context->data[i] = tensors[i]->data.u8;
+	}
+	return _ccv_nnc_norm_dims(params, tensors, dims);
+}
+
 int ccv_nnc_sycl_norm(const ccv_nnc_sycl_norm_param_t& params, const ccv_nnc_tensor_t* const a, const ccv_nnc_tensor_t* const scale, const ccv_nnc_tensor_t* const bias, ccv_nnc_tensor_t* const b, ccv_nnc_tensor_t* const saved_mean, ccv_nnc_tensor_t* const saved_inv_std, ccv_nnc_stream_context_t* const stream_context)
 {
 	if (ccv_nnc_tensor_count(b->info) == 0 && ccv_nnc_tensor_count(a->info) == 0)
@@ -1186,30 +1227,118 @@ int ccv_nnc_sycl_norm(const ccv_nnc_sycl_norm_param_t& params, const ccv_nnc_ten
 		(const ccv_nnc_tensor_view_t*)a, (const ccv_nnc_tensor_view_t*)b, (const ccv_nnc_tensor_view_t*)scale,
 		(const ccv_nnc_tensor_view_t*)bias, (const ccv_nnc_tensor_view_t*)saved_mean, (const ccv_nnc_tensor_view_t*)saved_inv_std
 	};
-	norm_context_t context = {
-		.op = params.op,
-		.epsilon = params.epsilon,
-		.limit = params.clip ? 1.f / params.output_scale : INFINITY,
-		.output_scale = params.output_scale,
-	};
-	if (a->info.datatype != b->info.datatype)
-		return CCV_NNC_EXEC_INVALID;
-	int i;
-	for (i = 0; i < NORM_OPERAND_SIZE; i++)
-	{
-		if (!tensors[i])
-			continue;
-		if (!_ccv_nnc_norm_is_float(tensors[i]->info.datatype))
-			return CCV_NNC_EXEC_INVALID;
-		context.datatype[i] = tensors[i]->info.datatype;
-		context.data[i] = tensors[i]->data.u8;
-	}
+	norm_context_t context;
 	norm_dims_t dims;
-	if (!_ccv_nnc_norm_dims(params, tensors, &dims))
+	if (a->info.datatype != b->info.datatype || !_ccv_nnc_norm_context(params, tensors, &context, &dims))
 		return CCV_NNC_EXEC_INVALID;
 	return ccv_nnc_sycl_dispatch<CCV_NNC_SYCL_FLOAT_TYPES>(a->info.datatype, [&](const auto type) {
 		return _ccv_nnc_norm<typename decltype(type)::type>(context, dims, stream_context);
 	});
+}
+
+// MARK - Chain
+
+// The operands of a chain for each row, in the order of the rows of a. Returns false if a row is not contiguous in one of them.
+template<int N>
+static bool _ccv_nnc_norm_chain_views(const ccv_nnc_sycl_norm_param_t& params, const ccv_nnc_sycl_chain_t& chain, const ccv_nnc_tensor_view_t* const a, ccv_nnc_sycl_views_t<N>* const views)
+{
+	const int nd = ccv_nnc_tensor_nd(a->info.dim);
+	const int keep_nd = nd - params.reduce_count;
+	int i, j, k = 0;
+	for (i = 0; i < params.reduce_count; i++)
+		if (params.reduce_axis[i] < keep_nd)
+			return false;
+	int64_t dim[CCV_NNC_MAX_DIM_ALLOC] = { 1 };
+	int64_t stride[N][CCV_NNC_MAX_DIM_ALLOC] = {};
+	for (i = 0; i < keep_nd; i++)
+		dim[i + 1] = a->info.dim[i];
+	for (i = 0; i < chain.size; i++)
+	{
+		const ccv_nnc_tensor_view_t* const b = chain.ops[i].b;
+		if (!b)
+			continue;
+		const int b_nd = ccv_nnc_tensor_nd(b->info.dim);
+		const int offset = nd - b_nd;
+		if (offset < 0 || b_nd < params.reduce_count)
+			return false;
+		int64_t b_stride[CCV_NNC_MAX_DIM_ALLOC];
+		ccv_nnc_sycl_tensor_get_stride(b, b_stride);
+		int64_t count = 1;
+		for (j = nd - 1; j >= keep_nd; j--)
+		{
+			if (b->info.dim[j - offset] != a->info.dim[j] || (a->info.dim[j] != 1 && b_stride[j - offset] != count))
+				return false;
+			count *= a->info.dim[j];
+		}
+		for (j = offset; j < keep_nd; j++)
+		{
+			if (b->info.dim[j - offset] == 1)
+				continue;
+			if (b->info.dim[j - offset] != a->info.dim[j] || b_stride[j - offset] % NORM_VECTOR_SIZE != 0)
+				return false;
+			stride[k][j + 1] = b_stride[j - offset];
+		}
+		if ((uintptr_t)b->data.u8 % (NORM_VECTOR_SIZE * CCV_GET_DATA_TYPE_SIZE(b->info.datatype)) != 0)
+			return false;
+		k++;
+	}
+	return ccv_nnc_sycl_views_from_stride<N>(keep_nd + 1, dim, stride, views);
+}
+
+template<typename A, typename T, typename B, bool VARIANCE, bool AFFINE, typename... Ops>
+static bool _ccv_nnc_norm_chain(const ccv_nnc_sycl_norm_param_t& params, const norm_context_t& context, const norm_dims_t& dims, const ccv_nnc_sycl_chain_t& ops, const ccv_nnc_tensor_view_t* const a, ccv_nnc_stream_context_t* const stream_context)
+{
+	using Chain = ccv_nnc_sycl_chain_kernel_t<Ops...>;
+	if (context.datatype[NORM_A] != ccv_nnc_sycl_traits_t<A>::datatype || context.datatype[NORM_B] != ccv_nnc_sycl_traits_t<B>::datatype || VARIANCE != (context.op == CCV_NNC_SYCL_NORM_VARIANCE) || !Chain::is_same(ops, 0))
+		return false;
+	norm_views_t keep;
+	norm_reduce_views_t reduce;
+	norm_row_t row;
+	if (!dims.views(false, dims.nd, &keep) || !dims.views(true, dims.nd, &reduce) || !_ccv_nnc_norm_find_row<T>(context, dims, keep, reduce, &row))
+		return false;
+	if (row.count > NORM_ROW_SMALL_COUNT || row.count == NORM_MESSAGE_COUNT / 2 || row.count == NORM_MESSAGE_COUNT / 4)
+		return false;
+	const auto is_affine = [&](const int i, const int64_t stride) { return context.data[i] && context.datatype[i] == ccv_nnc_sycl_traits_t<T>::datatype && stride == 1; };
+	if (AFFINE ? !is_affine(NORM_SCALE, row.scale_stride) || (VARIANCE && !is_affine(NORM_BIAS, row.bias_stride)) : context.data[NORM_SCALE] || context.data[NORM_BIAS])
+		return false;
+	norm_chain_views_t<Chain> views = {};
+	if (Chain::OPERAND_SIZE > 0 && (!_ccv_nnc_norm_chain_views(params, ops, a, &views) || views.count != keep.count))
+		return false;
+	Chain chain;
+	chain.init(ops, 0);
+	const int sub_groups = row.count <= 1024 ? 1 : (row.count <= 2048 ? 2 : (row.count <= 4096 ? 4 : 8));
+	const bool back = ccv_nnc_sycl_walk_back({ context.data[NORM_B], context.data[NORM_A] }, keep.count * row.count * (sizeof(A) + sizeof(B)));
+	_ccv_nnc_norm_row<T, VARIANCE, AFFINE, A, B, Chain>(ccv_nnc_stream_context_get_queue(stream_context), context, keep, row, sub_groups, back, chain, views);
+	return true;
+}
+
+int ccv_nnc_sycl_norm_chain(const ccv_nnc_sycl_norm_param_t& params, const ccv_nnc_sycl_chain_t& chain, const ccv_nnc_tensor_t* const a, const ccv_nnc_tensor_t* const scale, const ccv_nnc_tensor_t* const bias, ccv_nnc_tensor_t* const b, ccv_nnc_stream_context_t* const stream_context)
+{
+	const ccv_nnc_tensor_view_t* const tensors[NORM_OPERAND_SIZE] = {
+		(const ccv_nnc_tensor_view_t*)a, (const ccv_nnc_tensor_view_t*)b, (const ccv_nnc_tensor_view_t*)scale, (const ccv_nnc_tensor_view_t*)bias
+	};
+	norm_context_t context;
+	norm_dims_t dims;
+	if (ccv_nnc_tensor_count(a->info) == 0 || !_ccv_nnc_norm_context(params, tensors, &context, &dims))
+		return CCV_NNC_EXEC_INVALID;
+	using half = sycl::half;
+	const ccv_nnc_tensor_view_t* const av = tensors[NORM_A];
+	using add_half_t = ccv_nnc_sycl_chain_op_t<CCV_NNC_SYCL_CHAIN_ADD, half>;
+	using add_float_t = ccv_nnc_sycl_chain_op_t<CCV_NNC_SYCL_CHAIN_ADD, float>;
+	using mul_half_t = ccv_nnc_sycl_chain_op_t<CCV_NNC_SYCL_CHAIN_MUL, half>;
+	using mul_float_t = ccv_nnc_sycl_chain_op_t<CCV_NNC_SYCL_CHAIN_MUL, float>;
+	using cmul_half_t = ccv_nnc_sycl_chain_op_t<CCV_NNC_SYCL_CHAIN_CMUL, half>;
+	using scale_half_t = ccv_nnc_sycl_chain_op_t<CCV_NNC_SYCL_CHAIN_SCALE, half>;
+	using to_half_t = ccv_nnc_sycl_chain_op_t<CCV_NNC_SYCL_CHAIN_CONVERT, half>;
+	// <data type of a, of the normalization, and of b, whether it is LAYER_NORM, whether it has a scale, the chain>
+	const bool is_done =
+		_ccv_nnc_norm_chain<half, float, float, false, true, mul_float_t, add_float_t>(params, context, dims, chain, av, stream_context) ||
+		_ccv_nnc_norm_chain<float, float, half, false, true, mul_float_t, to_half_t>(params, context, dims, chain, av, stream_context) ||
+		_ccv_nnc_norm_chain<float, float, half, false, true, to_half_t, mul_half_t, add_half_t>(params, context, dims, chain, av, stream_context) ||
+		_ccv_nnc_norm_chain<float, float, half, true, false, to_half_t, mul_half_t, add_half_t>(params, context, dims, chain, av, stream_context) ||
+		_ccv_nnc_norm_chain<half, half, half, false, true, cmul_half_t, scale_half_t>(params, context, dims, chain, av, stream_context) ||
+		_ccv_nnc_norm_chain<half, half, half, false, true, cmul_half_t>(params, context, dims, chain, av, stream_context);
+	return is_done ? CCV_NNC_EXEC_SUCCESS : CCV_NNC_EXEC_INVALID;
 }
 
 // MARK - Command
